@@ -965,5 +965,146 @@ class OrderDispatchRobolectricTest {
         assertEquals("cr_cancellation", reportCr["type"])
         assertEquals("Auto", reportCr["status"])
     }
+
+    @Test
+    fun `accept write updates only allowed rider fields, omits unchanged status, and uses real Timestamp for statusHistory at`() {
+        val nowTs = com.google.firebase.Timestamp.now()
+        val historyEntry = com.example.data.models.StatusHistoryHelper.buildEntry(
+            status = "Ready",
+            at = nowTs
+        )
+        assertTrue(historyEntry["at"] is com.google.firebase.Timestamp)
+        assertEquals("Ready", historyEntry["status"])
+        assertEquals(
+            "Timestamp (Firestore Timestamp)",
+            com.example.data.models.StatusHistoryHelper.describeAtType(historyEntry["at"])
+        )
+        assertFalse(com.example.data.models.StatusHistoryHelper.isTimestampAt(1700000000000L))
+        assertFalse(
+            com.example.data.models.StatusHistoryHelper.isTimestampAt(
+                com.google.firebase.firestore.FieldValue.serverTimestamp()
+            )
+        )
+
+        val foodUpdates = com.example.data.models.AcceptOrderRules.buildAcceptUpdates(
+            authUid = "rider_1",
+            riderName = "Juan",
+            riderPhone = "09171234567",
+            riderPhotoUrl = "https://example.com/photo.jpg",
+            riderVehicle = mapOf("type" to "motorcycle", "plate" to "ABC123", "model" to "Click", "color" to "Red"),
+            serviceType = "food",
+            existingDbStatus = "Ready",
+            stepForOrder = OrderStepConstants.STEP_TO_MERCHANT,
+            batchId = "batch_1",
+            batchIndex = 1,
+            feeEstimate = 55.0,
+            riderQuoteMap = mapOf("net" to 55.0),
+            statusHistoryValue = com.google.firebase.firestore.FieldValue.arrayUnion(historyEntry),
+            updatedAtValue = com.google.firebase.firestore.FieldValue.serverTimestamp()
+        )
+        // Must NOT rewrite status when it stays "Ready", nor rewrite unowned fields
+        assertFalse(foodUpdates.containsKey("status"))
+        val forbiddenKeys = listOf(
+            "riderRequest", "dispatch", "fees", "items",
+            "pickup", "dropoff", "paymentMethod", "cityId", "serviceType"
+        )
+        forbiddenKeys.forEach { forbidden ->
+            assertFalse("Accept write must not include $forbidden", foodUpdates.containsKey(forbidden))
+        }
+        val expectedFoodKeys = setOf(
+            "riderId", "riderName", "riderPhone", "riderPhotoUrl", "riderStep",
+            "batchId", "batchIndex", "riderFeeEstimate", "riderQuote", "riderVehicle",
+            "statusHistory", "updatedAt"
+        )
+        assertEquals(expectedFoodKeys, foodUpdates.keys)
+
+        // Taxi changes status to "Driver is on the way" and includes exact status string
+        val taxiUpdates = com.example.data.models.AcceptOrderRules.buildAcceptUpdates(
+            authUid = "rider_1",
+            riderName = "Juan",
+            riderPhone = "09171234567",
+            riderPhotoUrl = "",
+            riderVehicle = mapOf("type" to "car4"),
+            serviceType = "taxi",
+            existingDbStatus = "Placed Order",
+            stepForOrder = OrderStepConstants.STEP_TO_PICKUP,
+            batchId = "batch_2",
+            batchIndex = 1,
+            feeEstimate = 120.0,
+            riderQuoteMap = null,
+            statusHistoryValue = com.google.firebase.firestore.FieldValue.arrayUnion(
+                com.example.data.models.StatusHistoryHelper.buildEntry("Driver is on the way", nowTs)
+            ),
+            updatedAtValue = com.google.firebase.firestore.FieldValue.serverTimestamp()
+        )
+        assertEquals("Driver is on the way", taxiUpdates["status"])
+        assertFalse(taxiUpdates.containsKey("riderRequest"))
+
+        // ServiceType check requires exact lowercase key from the 6 supported values
+        val badSvcChecks = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "rider_1",
+            riderStatus = "active",
+            riderAllowedServices = listOf("food", "convenience", "parcel", "pabili", "request_rider", "taxi"),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "Food",
+            orderVehicleType = "motorcycle",
+            orderCityId = "puerto_princesa",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = false,
+            userWalletBalance = 0.0,
+            orderRiderId = "",
+            orderStatus = "Ready",
+            statusHistoryAtValue = nowTs,
+            orderRiderIdIsNull = true
+        )
+        val svcCheck = badSvcChecks.first { it.key == "service_type_valid" }
+        assertFalse(svcCheck.passed)
+        assertTrue(svcCheck.detail.contains("\"Food\""))
+
+        val martCheck = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "rider_1",
+            riderStatus = "active",
+            riderAllowedServices = listOf("convenience"),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "mart",
+            orderVehicleType = "",
+            orderCityId = "",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = false,
+            userWalletBalance = 0.0,
+            orderRiderId = "",
+            orderStatus = "Ready",
+            statusHistoryAtValue = nowTs,
+            orderRiderIdIsNull = true
+        ).first { it.key == "service_type_valid" }
+        assertFalse(martCheck.passed)
+        assertTrue(martCheck.detail.contains("\"mart\""))
+
+        // Valid exact lowercase "food" + "Ready" passes all 12 checks
+        val goodChecks = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "rider_1",
+            riderStatus = "active",
+            riderAllowedServices = listOf("food"),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "food",
+            orderVehicleType = "motorcycle",
+            orderCityId = "puerto_princesa",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = false,
+            userWalletBalance = 0.0,
+            orderRiderId = "",
+            orderStatus = "Ready",
+            statusHistoryAtValue = nowTs,
+            orderRiderIdIsNull = true
+        )
+        assertTrue(goodChecks.all { it.passed })
+    }
 }
+
 

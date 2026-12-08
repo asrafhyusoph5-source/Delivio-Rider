@@ -87,6 +87,17 @@ fun AcceptOrderErrorDialog(
         }
     }
 
+    fun formatExactRaw(raw: String?): String {
+        return when {
+            raw == null -> "(null / missing)"
+            raw.isEmpty() -> "\"\" (empty)"
+            else -> "\"$raw\""
+        }
+    }
+
+    val resolvedRawStatus = errorDetails.rawStatus ?: errorDetails.currentStatus.ifBlank { null }
+    val resolvedAtType = errorDetails.statusHistoryAtType.ifBlank { "(not recorded)" }
+
     val clipboardText = buildString {
         appendLine("=== ACCEPT ORDER ERROR ===")
         appendLine("Summary: $resolvedShortMessage")
@@ -94,6 +105,14 @@ fun AcceptOrderErrorDialog(
         appendLine("Order ID: ${errorDetails.orderId}")
         appendLine("Order Current Status: ${errorDetails.currentStatus}")
         appendLine("FirebaseAuth UID: ${errorDetails.authUid}")
+        appendLine("Raw Order & Write Values:")
+        appendLine("  order.serviceType: ${formatExactRaw(errorDetails.rawServiceType)}")
+        appendLine("  order.vehicleType: ${formatExactRaw(errorDetails.rawVehicleType)}")
+        appendLine("  order.fulfillment: ${formatExactRaw(errorDetails.rawFulfillment)}")
+        appendLine("  order.paymentMethod: ${formatExactRaw(errorDetails.rawPaymentMethod)}")
+        appendLine("  order.status: ${formatExactRaw(resolvedRawStatus)}")
+        appendLine("  order.cityId: ${formatExactRaw(errorDetails.rawCityId)}")
+        appendLine("  statusHistory[new].at type: $resolvedAtType")
         if (errorDetails.checks.isNotEmpty()) {
             appendLine("Checks:")
             errorDetails.checks.forEach { chk ->
@@ -282,6 +301,35 @@ fun AcceptOrderErrorDialog(
                             isMono = true
                         )
 
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("accept_error_raw_values_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "RAW ORDER & WRITE VALUES",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                RawValueLine("order.serviceType", formatExactRaw(errorDetails.rawServiceType))
+                                RawValueLine("order.vehicleType", formatExactRaw(errorDetails.rawVehicleType))
+                                RawValueLine("order.fulfillment", formatExactRaw(errorDetails.rawFulfillment))
+                                RawValueLine("order.paymentMethod", formatExactRaw(errorDetails.rawPaymentMethod))
+                                RawValueLine("order.status", formatExactRaw(resolvedRawStatus))
+                                RawValueLine("order.cityId", formatExactRaw(errorDetails.rawCityId))
+                                RawValueLine("statusHistory[new].at", resolvedAtType)
+                            }
+                        }
+
                         if (errorDetails.fieldsWritten.isNotEmpty()) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -455,4 +503,17 @@ private fun DetailRow(
             )
         }
     }
+}
+
+@Composable
+private fun RawValueLine(
+    field: String,
+    value: String
+) {
+    Text(
+        text = "• $field: $value",
+        style = MaterialTheme.typography.bodySmall,
+        fontFamily = FontFamily.Monospace,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }

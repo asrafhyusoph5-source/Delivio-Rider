@@ -1840,7 +1840,8 @@ class RiderRepository(
         val currentRider = _rider.value
         val authUid = auth.currentUser?.uid ?: currentRider?.uid ?: ""
         val firstOrder = bundle.orders.firstOrNull()
-        val initialRawStatus = AcceptOrderRules.formatRawStatus(firstOrder?.status)
+        val initialExactStatus = firstOrder?.status
+        val initialRawStatus = AcceptOrderRules.formatRawStatus(initialExactStatus)
 
         if (currentRider == null || authUid.isEmpty()) {
             val shortMsg = "Rider profile or FirebaseAuth session is not ready"
@@ -1851,7 +1852,14 @@ class RiderRepository(
                     currentStatus = initialRawStatus,
                     authUid = authUid,
                     fieldsWritten = emptyMap(),
-                    shortMessage = shortMsg
+                    shortMessage = shortMsg,
+                    rawServiceType = firstOrder?.serviceType,
+                    rawVehicleType = firstOrder?.vehicleType,
+                    rawFulfillment = firstOrder?.fulfillment,
+                    rawPaymentMethod = firstOrder?.paymentMethod,
+                    rawStatus = initialExactStatus,
+                    rawCityId = firstOrder?.cityId,
+                    statusHistoryAtType = "Not written (session not ready)"
                 )
             )
             return
@@ -1863,6 +1871,13 @@ class RiderRepository(
         if (blockedOrder != null) {
             _incomingOfferBundle.value = null
             _incomingOffer.value = null
+            val plannedHistoryEntry = StatusHistoryHelper.buildEntry(
+                status = AcceptOrderRules.resolveAcceptStatusUpdate(
+                    serviceType = blockedOrder.serviceType,
+                    existingDbStatus = blockedOrder.status
+                ).second,
+                at = Timestamp.now()
+            )
             val checks = AcceptOrderRules.evaluateAcceptChecks(
                 myUid = authUid,
                 riderStatus = currentRider.status,
@@ -1877,7 +1892,12 @@ class RiderRepository(
                 onHold = blockedOrder.onHold,
                 isCashOrder = WalletLedgerHelper.isCodOrder(blockedOrder),
                 userWalletBalance = effectiveWalletBalance(),
-                orderRiderId = blockedOrder.riderId.orEmpty()
+                orderRiderId = blockedOrder.riderId.orEmpty(),
+                orderFulfillment = blockedOrder.fulfillment,
+                orderPaymentMethod = blockedOrder.paymentMethod,
+                orderStatus = blockedOrder.status,
+                statusHistoryAtValue = plannedHistoryEntry["at"],
+                orderRiderIdIsNull = blockedOrder.riderId == null
             )
             val shortMsg = AcceptOrderRules.buildShortFailureMessage(checks, "This service is disabled for your account by admin")
             onError(
@@ -1888,7 +1908,14 @@ class RiderRepository(
                     authUid = authUid,
                     fieldsWritten = emptyMap(),
                     shortMessage = shortMsg,
-                    checks = checks
+                    checks = checks,
+                    rawServiceType = blockedOrder.serviceType,
+                    rawVehicleType = blockedOrder.vehicleType,
+                    rawFulfillment = blockedOrder.fulfillment,
+                    rawPaymentMethod = blockedOrder.paymentMethod,
+                    rawStatus = blockedOrder.status,
+                    rawCityId = blockedOrder.cityId,
+                    statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"])
                 )
             )
             return
@@ -1900,6 +1927,15 @@ class RiderRepository(
             _incomingOfferBundle.value = null
             _incomingOffer.value = null
             val targetOrd = firstOrder
+            val plannedHistoryEntry = if (targetOrd != null) {
+                StatusHistoryHelper.buildEntry(
+                    status = AcceptOrderRules.resolveAcceptStatusUpdate(
+                        serviceType = targetOrd.serviceType,
+                        existingDbStatus = targetOrd.status
+                    ).second,
+                    at = Timestamp.now()
+                )
+            } else null
             val checks = if (targetOrd != null) {
                 AcceptOrderRules.evaluateAcceptChecks(
                     myUid = authUid,
@@ -1915,7 +1951,12 @@ class RiderRepository(
                     onHold = targetOrd.onHold,
                     isCashOrder = true,
                     userWalletBalance = effectiveWalletBalance(),
-                    orderRiderId = targetOrd.riderId.orEmpty()
+                    orderRiderId = targetOrd.riderId.orEmpty(),
+                    orderFulfillment = targetOrd.fulfillment,
+                    orderPaymentMethod = targetOrd.paymentMethod,
+                    orderStatus = targetOrd.status,
+                    statusHistoryAtValue = plannedHistoryEntry?.get("at"),
+                    orderRiderIdIsNull = targetOrd.riderId == null
                 )
             } else emptyList()
             onError(
@@ -1926,7 +1967,14 @@ class RiderRepository(
                     authUid = authUid,
                     fieldsWritten = emptyMap(),
                     shortMessage = WalletLedgerHelper.COD_PAUSED_REASON,
-                    checks = checks
+                    checks = checks,
+                    rawServiceType = targetOrd?.serviceType,
+                    rawVehicleType = targetOrd?.vehicleType,
+                    rawFulfillment = targetOrd?.fulfillment,
+                    rawPaymentMethod = targetOrd?.paymentMethod,
+                    rawStatus = targetOrd?.status,
+                    rawCityId = targetOrd?.cityId,
+                    statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry?.get("at"))
                 )
             )
             return
@@ -1994,6 +2042,13 @@ class RiderRepository(
             var writeMap: Map<String, Any?> = emptyMap()
             var lastObservedOrderId: String = firstOrder?.id ?: bundle.id
             var lastObservedRawStatus: String = initialRawStatus
+            var lastObservedRawServiceType: String? = firstOrder?.serviceType
+            var lastObservedRawVehicleType: String? = firstOrder?.vehicleType
+            var lastObservedRawFulfillment: String? = firstOrder?.fulfillment
+            var lastObservedRawPaymentMethod: String? = firstOrder?.paymentMethod
+            var lastObservedExactStatus: String? = firstOrder?.status
+            var lastObservedRawCityId: String? = firstOrder?.cityId
+            var lastObservedHistoryAtType: String = StatusHistoryHelper.describeAtType(Timestamp.now())
             var lastFailureDecision: AcceptOrderDecision? = null
             var lastObservedChecks: List<AcceptOrderCheckItem> = emptyList()
 
@@ -2023,6 +2078,7 @@ class RiderRepository(
                 val liveFallbackVehicleType = ((riderSnap.get("vehicle") as? Map<*, *>)?.get("type")?.toString())
                     ?.trim()
                     .orEmpty()
+                val liveUserRole = if (userSnap.exists()) userSnap.getString("role") else null
                 val liveUserWalletBalance = if (userSnap.exists()) {
                     OrderDocumentParser.safeDouble(userSnap.get("walletBalance"))
                 } else {
@@ -2044,7 +2100,46 @@ class RiderRepository(
                     }
                     lastObservedRawStatus = rawStatusFormatted
 
+                    val exactStatusRaw: String? = if (exists) {
+                        snapshot.get("status")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.status
+                    }
+                    val exactServiceRaw: String? = if (exists) {
+                        snapshot.get("serviceType")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.serviceType
+                    }
+                    val exactVehicleRaw: String? = if (exists) {
+                        snapshot.get("vehicleType")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.vehicleType
+                    }
+                    val exactFulfillmentRaw: String? = if (exists) {
+                        snapshot.get("fulfillment")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.fulfillment
+                    }
+                    val exactPaymentRaw: String? = if (exists) {
+                        snapshot.get("paymentMethod")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.paymentMethod
+                    }
+                    val exactCityRaw: String? = if (exists) {
+                        snapshot.get("cityId")?.let { it as? String ?: it.toString() }
+                    } else {
+                        order.cityId
+                    }
+
+                    lastObservedRawServiceType = exactServiceRaw
+                    lastObservedRawVehicleType = exactVehicleRaw
+                    lastObservedRawFulfillment = exactFulfillmentRaw
+                    lastObservedRawPaymentMethod = exactPaymentRaw
+                    lastObservedExactStatus = exactStatusRaw
+                    lastObservedRawCityId = exactCityRaw
+
                     val rawRiderId = if (exists) snapshot.get("riderId") else null
+                    val riderIdIsNull = if (exists) (!snapshot.contains("riderId") || rawRiderId == null) else null
                     val rawRiderIdStr = when (rawRiderId) {
                         null -> ""
                         is String -> rawRiderId.trim()
@@ -2052,14 +2147,6 @@ class RiderRepository(
                     }
                     val rawReqMap = if (exists) OrderDocumentParser.safeMap(snapshot.get("riderRequest")) else null
                     val rawReqStatus = rawReqMap?.get("status") ?: if (exists) snapshot.get("riderRequestStatus") else null
-                    val rawServiceType = if (exists) snapshot.get("serviceType") ?: order.serviceType else order.serviceType
-                    val rawVehicleType = if (exists) snapshot.get("vehicleType") ?: order.vehicleType else order.vehicleType
-                    val rawCityId = (if (exists) OrderDocumentParser.safeStringOrNull(snapshot.get("cityId")) else null)
-                        ?.ifBlank { null }
-                        ?: order.cityId
-                    val rawPaymentMethod = (if (exists) OrderDocumentParser.safeStringOrNull(snapshot.get("paymentMethod")) else null)
-                        ?.ifBlank { null }
-                        ?: order.paymentMethod
                     val excludes = if (exists) {
                         (snapshot.get("excludeRiderIds") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
                     } else {
@@ -2072,7 +2159,7 @@ class RiderRepository(
                         riderIdRaw = rawRiderId,
                         statusRaw = rawStatusObj,
                         riderRequestStatusRaw = rawReqStatus,
-                        serviceTypeRaw = rawServiceType,
+                        serviceTypeRaw = exactServiceRaw,
                         excludeRiderIds = excludes,
                         myUid = authUid,
                         onHold = isOnHold
@@ -2083,22 +2170,32 @@ class RiderRepository(
                         return@forEach
                     }
 
-                    val cityServicesMap = rawCityId.takeIf { it.isNotBlank() }?.let { cid ->
+                    val cityIdForLookup = exactCityRaw?.trim().orEmpty()
+                    val cityServicesMap = cityIdForLookup.takeIf { it.isNotBlank() }?.let { cid ->
                         citySnaps[cid]?.takeIf { it.exists() }?.get("services") as? Map<*, *>
                     }
-                    val orderSvcStr = rawServiceType.toString().trim()
-                    val normOrderSvc = OrderStepConstants.normalizeOrderServiceKey(orderSvcStr)
+                    val orderSvcExact = exactServiceRaw ?: ""
                     val cityServiceOnVal = if (cityServicesMap == null) {
                         true
                     } else {
-                        val rawVal = cityServicesMap[orderSvcStr] ?: cityServicesMap[normOrderSvc]
+                        val rawVal = cityServicesMap[orderSvcExact]
                         when (rawVal) {
+                            null -> true
                             is Boolean -> rawVal
-                            is String -> rawVal.toBooleanStrictOrNull() ?: true
-                            else -> true
+                            else -> false
                         }
                     }
-                    val isCashOrder = rawPaymentMethod.trim().lowercase(Locale.US) in setOf("cod", "cash")
+                    val isCashOrder = (exactPaymentRaw ?: "").trim().lowercase(Locale.US) in setOf("cod", "cash")
+
+                    val (_, plannedHistoryStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                        serviceType = orderSvcExact,
+                        existingDbStatus = exactStatusRaw.orEmpty()
+                    )
+                    val plannedHistoryEntry = StatusHistoryHelper.buildEntry(
+                        status = plannedHistoryStatus,
+                        at = Timestamp.now()
+                    )
+                    lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"])
 
                     val checks = AcceptOrderRules.evaluateAcceptChecks(
                         myUid = authUid,
@@ -2106,15 +2203,21 @@ class RiderRepository(
                         riderAllowedServices = liveAllowedServices,
                         riderTopLevelVehicleType = liveTopLevelVehicleType,
                         riderFallbackVehicleType = liveFallbackVehicleType,
-                        orderServiceType = orderSvcStr,
-                        orderVehicleType = rawVehicleType.toString(),
-                        orderCityId = rawCityId,
+                        orderServiceType = orderSvcExact,
+                        orderVehicleType = exactVehicleRaw ?: "",
+                        orderCityId = exactCityRaw ?: "",
                         isCityServiceOn = cityServiceOnVal,
                         excludeRiderIds = excludes,
                         onHold = isOnHold,
                         isCashOrder = isCashOrder,
                         userWalletBalance = liveUserWalletBalance,
-                        orderRiderId = rawRiderIdStr
+                        orderRiderId = rawRiderIdStr,
+                        orderFulfillment = exactFulfillmentRaw,
+                        orderPaymentMethod = exactPaymentRaw,
+                        orderStatus = exactStatusRaw,
+                        statusHistoryAtValue = plannedHistoryEntry["at"],
+                        orderRiderIdIsNull = riderIdIsNull,
+                        userRole = liveUserRole
                     )
                     lastObservedChecks = checks
 
@@ -2146,7 +2249,7 @@ class RiderRepository(
                             lastFailureDecision = AcceptOrderDecision.UNAVAILABLE
                             android.util.Log.w(
                                 "STATUS",
-                                "Accept unavailable for order=${order.id}: exists=$exists, status='$rawStatusFormatted', service='$rawServiceType'"
+                                "Accept unavailable for order=${order.id}: exists=$exists, status='$rawStatusFormatted', service='$exactServiceRaw'"
                             )
                             throw FirebaseFirestoreException(
                                 eval.reason,
@@ -2163,13 +2266,14 @@ class RiderRepository(
                     val computedQuote = computedQuotesByOrderId[order.id]
                     val feeEstimate = computedQuote?.net ?: bundle.breakdowns.getOrNull(idx)?.totalPay ?: 0.0
 
-                    val currentStatus = OrderDocumentParser.safeStringOrNull(snapshot.get("status"))
-                        ?.trim()
-                        ?.ifBlank { null }
+                    val existingDbStatus = (snapshot.get("status") as? String)
+                        ?: OrderDocumentParser.safeStringOrNull(snapshot.get("status"))
                         ?: OrderStepConstants.STATUS_PLACED_ORDER
-                    val serviceType = OrderStepConstants.normalizeOrderServiceKey(
-                        OrderDocumentParser.safeStringOrNull(snapshot.get("serviceType")) ?: order.serviceType
-                    ).ifBlank { OrderStepConstants.SERVICE_FOOD }
+                    val exactSnapshotService = (snapshot.get("serviceType") as? String)
+                        ?: OrderDocumentParser.safeStringOrNull(snapshot.get("serviceType"))
+                        ?: order.serviceType
+                    val serviceType = OrderStepConstants.normalizeOrderServiceKey(exactSnapshotService)
+                        .ifBlank { OrderStepConstants.SERVICE_FOOD }
 
                     val stepForOrder = when (serviceType) {
                         OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STEP_TO_PICKUP
@@ -2178,65 +2282,38 @@ class RiderRepository(
                         else -> OrderStepConstants.STEP_TO_MERCHANT
                     }
 
-                    val updates = mutableMapOf<String, Any>()
-                    updates["riderId"] = authUid
-                    updates["riderName"] = currentRider.name
-                    updates["riderPhone"] = currentRider.phone
-                    updates["riderPhotoUrl"] = currentRider.photoUrl
-                    updates["riderStep"] = stepForOrder
-                    updates["batchId"] = batchId
-                    updates["batchIndex"] = rank
-                    updates["riderFeeEstimate"] = feeEstimate
-                    if (computedQuote != null) {
-                        updates["riderQuote"] = computedQuote.toFirestoreMap(useServerTimestamp = true)
-                    }
-
-                    updates["riderVehicle"] = mapOf(
-                        "type" to currentRider.vehicle.type,
-                        "plate" to currentRider.vehicle.plateNumber,
-                        "model" to currentRider.vehicle.model,
-                        "color" to currentRider.vehicle.color
+                    val (_, newStatusForHistory) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                        serviceType = serviceType,
+                        existingDbStatus = existingDbStatus
                     )
-
-                    if (serviceType == OrderStepConstants.SERVICE_REQUEST ||
-                        serviceType == OrderStepConstants.SERVICE_TAXI ||
-                        snapshot.contains("riderRequest")
-                    ) {
-                        val existingReq = (snapshot.get("riderRequest") as? Map<*, *>)
-                            ?.mapKeys { it.key.toString() }
-                            ?.toMutableMap()
-                            ?: mutableMapOf()
-                        existingReq["status"] = OrderStepConstants.REQ_RIDER_ASSIGNED
-                        updates["riderRequest"] = existingReq
-                    }
-
-                    val newStatusForHistory = when (serviceType) {
-                        OrderStepConstants.SERVICE_TAXI -> {
-                            val taxiStatus = OrderStepConstants.STATUS_DRIVER_ON_WAY
-                            updates["status"] = taxiStatus
-                            taxiStatus
-                        }
-                        OrderStepConstants.SERVICE_PARCEL -> {
-                            val parcelStatus = OrderStepConstants.STATUS_RIDER_ON_WAY_SENDER
-                            updates["status"] = parcelStatus
-                            parcelStatus
-                        }
-                        OrderStepConstants.SERVICE_PABILI -> {
-                            val pabiliStatus = OrderStepConstants.STATUS_RIDER_ON_WAY_VENDOR
-                            updates["status"] = pabiliStatus
-                            pabiliStatus
-                        }
-                        else -> currentStatus
-                    }
-
-                    val nowTs = com.google.firebase.Timestamp.now()
-                    val historyEntry = mapOf(
-                        "status" to newStatusForHistory,
-                        "at" to nowTs,
-                        "timestamp" to nowTs
+                    val nowTs = Timestamp.now()
+                    val historyEntry = StatusHistoryHelper.buildEntry(
+                        status = newStatusForHistory,
+                        at = nowTs
                     )
-                    updates["statusHistory"] = FieldValue.arrayUnion(historyEntry)
-                    updates["updatedAt"] = FieldValue.serverTimestamp()
+                    lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(historyEntry["at"])
+
+                    val updates = AcceptOrderRules.buildAcceptUpdates(
+                        authUid = authUid,
+                        riderName = currentRider.name,
+                        riderPhone = currentRider.phone,
+                        riderPhotoUrl = currentRider.photoUrl,
+                        riderVehicle = mapOf(
+                            "type" to currentRider.vehicle.type,
+                            "plate" to currentRider.vehicle.plateNumber,
+                            "model" to currentRider.vehicle.model,
+                            "color" to currentRider.vehicle.color
+                        ),
+                        serviceType = serviceType,
+                        existingDbStatus = existingDbStatus,
+                        stepForOrder = stepForOrder,
+                        batchId = batchId,
+                        batchIndex = rank,
+                        feeEstimate = feeEstimate,
+                        riderQuoteMap = computedQuote?.toFirestoreMap(useServerTimestamp = true),
+                        statusHistoryValue = FieldValue.arrayUnion(historyEntry),
+                        updatedAtValue = FieldValue.serverTimestamp()
+                    )
 
                     writeMap = updates
                     tx.update(ref, updates)
@@ -2263,12 +2340,10 @@ class RiderRepository(
                         OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STEP_TO_VENDOR
                         else -> OrderStepConstants.STEP_TO_MERCHANT
                     }
-                    val newStatus = when (serviceType) {
-                        OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STATUS_DRIVER_ON_WAY
-                        OrderStepConstants.SERVICE_PARCEL -> OrderStepConstants.STATUS_RIDER_ON_WAY_SENDER
-                        OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STATUS_RIDER_ON_WAY_VENDOR
-                        else -> ord.status
-                    }
+                    val (_, newStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                        serviceType = serviceType,
+                        existingDbStatus = ord.status
+                    )
                     ord.copy(
                         riderId = authUid,
                         riderName = currentRider.name,
@@ -2301,6 +2376,8 @@ class RiderRepository(
                 } else {
                     val targetOrd = firstOrder
                     if (targetOrd != null) {
+                        val fallbackAt = Timestamp.now()
+                        lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(fallbackAt)
                         AcceptOrderRules.evaluateAcceptChecks(
                             myUid = authUid,
                             riderStatus = currentRider.status,
@@ -2315,7 +2392,12 @@ class RiderRepository(
                             onHold = targetOrd.onHold,
                             isCashOrder = WalletLedgerHelper.isCodOrder(targetOrd),
                             userWalletBalance = effectiveWalletBalance(),
-                            orderRiderId = targetOrd.riderId.orEmpty()
+                            orderRiderId = targetOrd.riderId.orEmpty(),
+                            orderFulfillment = targetOrd.fulfillment,
+                            orderPaymentMethod = targetOrd.paymentMethod,
+                            orderStatus = targetOrd.status,
+                            statusHistoryAtValue = fallbackAt,
+                            orderRiderIdIsNull = targetOrd.riderId == null
                         )
                     } else emptyList()
                 }
@@ -2327,7 +2409,14 @@ class RiderRepository(
                     authUid = authUid,
                     fieldsWritten = writeMap,
                     shortMessage = shortMsg,
-                    checks = finalChecks
+                    checks = finalChecks,
+                    rawServiceType = lastObservedRawServiceType,
+                    rawVehicleType = lastObservedRawVehicleType,
+                    rawFulfillment = lastObservedRawFulfillment,
+                    rawPaymentMethod = lastObservedRawPaymentMethod,
+                    rawStatus = lastObservedExactStatus,
+                    rawCityId = lastObservedRawCityId,
+                    statusHistoryAtType = lastObservedHistoryAtType
                 )
                 onError(errorDetails)
             }
@@ -2363,7 +2452,9 @@ class RiderRepository(
                 orderId = orderId,
                 currentStatus = "expired",
                 authUid = auth.currentUser?.uid ?: "",
-                fieldsWritten = emptyMap()
+                fieldsWritten = emptyMap(),
+                rawStatus = "expired",
+                statusHistoryAtType = "Not written (offer expired)"
             )
         )
     }
@@ -2611,11 +2702,9 @@ class RiderRepository(
         }
 
         // statusHistory (arrayUnion with Timestamp.now())
-        val nowHistoryTs = com.google.firebase.Timestamp.now()
-        val historyEntry = mapOf(
-            "status" to nextStatus,
-            "at" to nowHistoryTs,
-            "timestamp" to nowHistoryTs
+        val historyEntry = StatusHistoryHelper.buildEntry(
+            status = nextStatus,
+            at = Timestamp.now()
         )
         updates["statusHistory"] = FieldValue.arrayUnion(historyEntry)
 
@@ -2903,16 +2992,15 @@ class RiderRepository(
                 val finalUpdates = updates.toMutableMap()
                 if (expectedFood == FoodStepStage.TO_MERCHANT && actualDbStatus.isNotBlank()) {
                     // Preserve live merchant status (e.g. Preparing -> Ready) without overwriting it on arrival
-                    finalUpdates["status"] = actualDbStatus
-                    val nowArrivalTs = com.google.firebase.Timestamp.now()
+                    val exactArrivalStatus = (snap.get("status") as? String) ?: actualDbStatus
+                    finalUpdates["status"] = exactArrivalStatus
                     finalUpdates["statusHistory"] = FieldValue.arrayUnion(
-                        mapOf(
-                            "status" to actualDbStatus,
-                            "at" to nowArrivalTs,
-                            "timestamp" to nowArrivalTs
+                        StatusHistoryHelper.buildEntry(
+                            status = exactArrivalStatus,
+                            at = Timestamp.now()
                         )
                     )
-                    effectiveWrittenStatus = actualDbStatus
+                    effectiveWrittenStatus = exactArrivalStatus
                 }
                 tx.update(orderRef, finalUpdates)
             }.addOnSuccessListener {
@@ -3056,6 +3144,7 @@ class RiderRepository(
                 reason = reason,
                 createdAtValue = FieldValue.serverTimestamp()
             )
+            val revertStatus = OrderReleaseRules.computeRevertStatus(liveServiceType, liveStatus)
             val orderUpdates = OrderReleaseRules.buildOrderReleaseUpdates(
                 serviceType = liveServiceType,
                 currentStatusRaw = liveStatus,
@@ -3064,7 +3153,13 @@ class RiderRepository(
                 excludeRiderIdsValue = FieldValue.arrayUnion(authUid),
                 updatedAtValue = FieldValue.serverTimestamp(),
                 reason = reason,
-                existingRiderRequest = existingRiderReq
+                existingRiderRequest = existingRiderReq,
+                statusHistoryValue = FieldValue.arrayUnion(
+                    StatusHistoryHelper.buildEntry(
+                        status = revertStatus,
+                        at = Timestamp.now()
+                    )
+                )
             )
 
             tx.set(reportRef, reportData)
@@ -3131,7 +3226,8 @@ class RiderRepository(
                     mapOf(
                         "batchIndex" to quote.batchIndex,
                         "riderFeeEstimate" to quote.net,
-                        "riderQuote" to quote.toFirestoreMap(useServerTimestamp = true)
+                        "riderQuote" to quote.toFirestoreMap(useServerTimestamp = true),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
             }
@@ -4897,15 +4993,13 @@ class RiderRepository(
         val userRef = if (uid.isNotBlank()) db.collection("users").document(uid) else null
         val nextOrderRef = nextOrderToPromote?.let { db.collection("orders").document(it.id) }
         val promoteUpdates = if (nextOrderToPromote != null) {
-            val nowPromoteTs = com.google.firebase.Timestamp.now()
             mapOf<String, Any>(
                 "status" to OrderStepConstants.STATUS_RIDER_ON_THE_WAY,
                 "updatedAt" to FieldValue.serverTimestamp(),
                 "statusHistory" to FieldValue.arrayUnion(
-                    mapOf(
-                        "status" to OrderStepConstants.STATUS_RIDER_ON_THE_WAY,
-                        "at" to nowPromoteTs,
-                        "timestamp" to nowPromoteTs
+                    StatusHistoryHelper.buildEntry(
+                        status = OrderStepConstants.STATUS_RIDER_ON_THE_WAY,
+                        at = Timestamp.now()
                     )
                 )
             )

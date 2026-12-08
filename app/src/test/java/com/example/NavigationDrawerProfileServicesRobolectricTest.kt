@@ -328,7 +328,7 @@ class NavigationDrawerProfileServicesRobolectricTest {
         assertTrue(OrderStepConstants.isServiceAllowedMatch(listOf("instant"), "request_rider"))
         assertTrue(OrderStepConstants.isServiceAllowedMatch(listOf("request_rider"), "instant"))
 
-        // Evaluate 8 checks: failing rider status, vehicle match, city off, excluded, onHold, negative cash wallet, taken riderId
+        // Evaluate 12 checks: failing rider status, vehicle match, city off, excluded, onHold, negative cash wallet, taken riderId, invalid serviceType/status/fulfillment/timestamp
         val checks = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
             myUid = "rider_1",
             riderStatus = "suspended",
@@ -343,11 +343,19 @@ class NavigationDrawerProfileServicesRobolectricTest {
             onHold = true,
             isCashOrder = true,
             userWalletBalance = -50.0,
-            orderRiderId = "other_rider"
+            orderRiderId = "other_rider",
+            orderFulfillment = "pickup",
+            orderPaymentMethod = "cod",
+            orderStatus = "ready",
+            statusHistoryAtValue = 1700000000000L,
+            orderRiderIdIsNull = false
         )
         val byKey = checks.associateBy { it.key }
-        assertEquals(8, checks.size)
+        assertEquals(12, checks.size)
         assertFalse(byKey.getValue("rider_status").passed)
+        assertTrue(byKey.getValue("service_type_valid").passed)
+        assertFalse(byKey.getValue("order_status_valid").passed)
+        assertFalse(byKey.getValue("fulfillment_delivery").passed)
         assertFalse(byKey.getValue("allowed_services").passed)
         assertFalse(byKey.getValue("vehicle_match").passed)
         assertFalse(byKey.getValue("city_service").passed)
@@ -355,6 +363,7 @@ class NavigationDrawerProfileServicesRobolectricTest {
         assertFalse(byKey.getValue("on_hold").passed)
         assertFalse(byKey.getValue("cod_wallet").passed)
         assertFalse(byKey.getValue("rider_id_empty").passed)
+        assertFalse(byKey.getValue("status_history_at_type").passed)
 
         // When riderId is already me -> ALREADY_OURS
         val alreadyOursEval = com.example.data.models.AcceptOrderRules.evaluateDocument(
@@ -372,6 +381,7 @@ class NavigationDrawerProfileServicesRobolectricTest {
 
     @Test
     fun acceptOrderErrorDialog_showsShortMessageAndDetailsButtonRevealingFailedChecks() {
+        val tsAt = com.google.firebase.Timestamp.now()
         val checks = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
             myUid = "rider_1",
             riderStatus = "active",
@@ -385,15 +395,27 @@ class NavigationDrawerProfileServicesRobolectricTest {
             onHold = false,
             isCashOrder = false,
             userWalletBalance = 100.0,
-            orderRiderId = ""
+            orderRiderId = "",
+            orderFulfillment = "delivery",
+            orderPaymentMethod = "wallet",
+            orderStatus = "Ready",
+            statusHistoryAtValue = tsAt,
+            orderRiderIdIsNull = true
         )
         val details = com.example.data.models.AcceptOrderErrorDetails(
             exceptionMessage = "PERMISSION_DENIED",
             orderId = "ord_99",
-            currentStatus = "Searching",
+            currentStatus = "Ready",
             authUid = "rider_1",
             shortMessage = com.example.data.models.AcceptOrderRules.buildShortFailureMessage(checks, "PERMISSION_DENIED"),
-            checks = checks
+            checks = checks,
+            rawServiceType = "taxi",
+            rawVehicleType = "car4",
+            rawFulfillment = "delivery",
+            rawPaymentMethod = "wallet",
+            rawStatus = "Ready",
+            rawCityId = "puerto_princesa",
+            statusHistoryAtType = com.example.data.models.StatusHistoryHelper.describeAtType(tsAt)
         )
 
         composeRule.setContent {
@@ -414,6 +436,14 @@ class NavigationDrawerProfileServicesRobolectricTest {
         composeRule.onNodeWithTag("accept_order_error_details_view").assertIsDisplayed()
         composeRule.onNodeWithTag("accept_check_vehicle_match").assertIsDisplayed()
         composeRule.onNodeWithTag("accept_check_allowed_services").assertIsDisplayed()
+        composeRule.onNodeWithTag("accept_error_raw_values_card").assertExists()
+        composeRule.onNodeWithText("• order.serviceType: \"taxi\"").assertExists()
+        composeRule.onNodeWithText("• order.vehicleType: \"car4\"").assertExists()
+        composeRule.onNodeWithText("• order.fulfillment: \"delivery\"").assertExists()
+        composeRule.onNodeWithText("• order.paymentMethod: \"wallet\"").assertExists()
+        composeRule.onNodeWithText("• order.status: \"Ready\"").assertExists()
+        composeRule.onNodeWithText("• order.cityId: \"puerto_princesa\"").assertExists()
+        composeRule.onNodeWithText("• statusHistory[new].at: Timestamp (Firestore Timestamp)").assertExists()
     }
 
     @Test
