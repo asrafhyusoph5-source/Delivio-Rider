@@ -2049,6 +2049,14 @@ class RiderRepository(
             var lastObservedExactStatus: String? = firstOrder?.status
             var lastObservedRawCityId: String? = firstOrder?.cityId
             var lastObservedHistoryAtType: String = StatusHistoryHelper.describeAtType(Timestamp.now())
+            var lastObservedUserRole: String? = null
+            var lastObservedWalletBalance: String? = null
+            var lastObservedExcludeRiderIds: String? = null
+            var lastObservedOnHold: String? = null
+            var lastObservedRiderAllowedServices: String? = null
+            var lastObservedCityServices: String? = null
+            var lastObservedOrderRiderId: String? = null
+            var lastObservedExistingHistory: String? = null
             var lastFailureDecision: AcceptOrderDecision? = null
             var lastObservedChecks: List<AcceptOrderCheckItem> = emptyList()
 
@@ -2065,25 +2073,80 @@ class RiderRepository(
                     val cid = (if (snapshot.exists()) OrderDocumentParser.safeStringOrNull(snapshot.get("cityId")) else null)
                         ?.ifBlank { null }
                         ?: bundle.orders[idx].cityId.ifBlank { null }
-                        ?: riderSnap.getString("cityId")?.trim()?.ifBlank { null }
+                        ?: OrderDocumentParser.safeStringOrNull(riderSnap.get("cityId"))?.trim()?.ifBlank { null }
                     if (!cid.isNullOrBlank() && !citySnaps.containsKey(cid)) {
                         citySnaps[cid] = tx.get(db.collection("cities").document(cid))
                     }
                 }
 
-                val liveRiderStatus = riderSnap.getString("status")?.trim().orEmpty()
-                val liveServiceAccess = OrderStepConstants.parseRiderServiceAccess(riderSnap.data)
-                val liveAllowedServices = liveServiceAccess.allowedServices
-                val liveTopLevelVehicleType = riderSnap.getString("vehicleType")?.trim().orEmpty()
+                val riderDocExists = riderSnap.exists()
+                val hasRiderStatusKey = riderDocExists && riderSnap.contains("status")
+                val rawRiderStatusObj = if (riderDocExists) riderSnap.get("status") else null
+                val riderStatusValidForRules = riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
+                val riderStatusRawDesc = if (!riderDocExists) {
+                    "(missing doc)"
+                } else {
+                    AcceptOrderRules.describeRawFirestoreValue(rawRiderStatusObj, hasRiderStatusKey)
+                }
+                val liveRiderStatus = when {
+                    !riderDocExists -> ""
+                    !hasRiderStatusKey -> "active"
+                    rawRiderStatusObj is String -> rawRiderStatusObj.trim()
+                    else -> rawRiderStatusObj?.toString()?.trim().orEmpty()
+                }
+
+                val hasAllowedKey = riderDocExists && riderSnap.contains("allowedServices")
+                val rawAllowedObj = if (riderDocExists) riderSnap.get("allowedServices") else null
+                val riderAllowedServicesValidForRules = riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
+                val riderAllowedServicesRawDesc = if (!riderDocExists) {
+                    "(missing doc)"
+                } else {
+                    AcceptOrderRules.describeRawFirestoreValue(rawAllowedObj, hasAllowedKey)
+                }
+                val riderAllowedServicesEmptyMeansAll = riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
+                val liveAllowedServices: List<String> = when {
+                    !riderDocExists -> emptyList()
+                    !hasAllowedKey -> emptyList()
+                    rawAllowedObj is List<*> -> rawAllowedObj.map { it?.toString().orEmpty() }
+                    else -> OrderStepConstants.parseRiderServiceAccess(riderSnap.data).allowedServices
+                }
+                lastObservedRiderAllowedServices = if (rawAllowedObj is List<*>) {
+                    "List[${rawAllowedObj.joinToString(", ") { AcceptOrderRules.describeRawFirestoreValue(it) }}]"
+                } else {
+                    riderAllowedServicesRawDesc
+                }
+
+                val liveTopLevelVehicleType = OrderDocumentParser.safeStringOrNull(riderSnap.get("vehicleType"))?.trim().orEmpty()
                 val liveFallbackVehicleType = ((riderSnap.get("vehicle") as? Map<*, *>)?.get("type")?.toString())
                     ?.trim()
                     .orEmpty()
-                val liveUserRole = if (userSnap.exists()) userSnap.getString("role") else null
-                val liveUserWalletBalance = if (userSnap.exists()) {
-                    OrderDocumentParser.safeDouble(userSnap.get("walletBalance"))
+
+                val userDocExists = userSnap.exists()
+                val hasUserRoleKey = userDocExists && userSnap.contains("role")
+                val rawUserRoleObj = if (userDocExists) userSnap.get("role") else null
+                val userRoleValidForRules = userDocExists && hasUserRoleKey && rawUserRoleObj is String
+                val userRoleRawDesc = if (!userDocExists) {
+                    "(missing doc)"
+                } else {
+                    AcceptOrderRules.describeRawFirestoreValue(rawUserRoleObj, hasUserRoleKey)
+                }
+                val liveUserRole = rawUserRoleObj as? String
+                lastObservedUserRole = userRoleRawDesc
+
+                val hasWalletKey = userDocExists && userSnap.contains("walletBalance")
+                val rawWalletObj = if (userDocExists) userSnap.get("walletBalance") else null
+                val walletBalanceValidNumberForRules = !userDocExists || !hasWalletKey || rawWalletObj is Number
+                val walletBalanceRawDesc = if (!userDocExists) {
+                    "(missing doc)"
+                } else {
+                    AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
+                }
+                val liveUserWalletBalance = if (userDocExists) {
+                    OrderDocumentParser.safeDouble(rawWalletObj)
                 } else {
                     null
                 }
+                lastObservedWalletBalance = walletBalanceRawDesc
 
                 // 2. Evaluate all orders in bundle
                 val docsToWrite = mutableListOf<Triple<Int, DocumentReference, DocumentSnapshot>>()
@@ -2139,20 +2202,56 @@ class RiderRepository(
                     lastObservedRawCityId = exactCityRaw
 
                     val rawRiderId = if (exists) snapshot.get("riderId") else null
-                    val riderIdIsNull = if (exists) (!snapshot.contains("riderId") || rawRiderId == null) else null
+                    val hasRiderIdKey = exists && snapshot.contains("riderId")
+                    val riderIdIsNull = if (exists) (!hasRiderIdKey || rawRiderId == null) else null
+                    val orderRiderIdValidType = !hasRiderIdKey || rawRiderId == null || rawRiderId is String
+                    val orderRiderIdRawDesc = if (exists) {
+                        AcceptOrderRules.describeRawFirestoreValue(rawRiderId, hasRiderIdKey)
+                    } else {
+                        "(missing doc)"
+                    }
+                    lastObservedOrderRiderId = orderRiderIdRawDesc
                     val rawRiderIdStr = when (rawRiderId) {
                         null -> ""
-                        is String -> rawRiderId.trim()
-                        else -> rawRiderId.toString().trim()
+                        is String -> rawRiderId
+                        else -> rawRiderId.toString()
                     }
                     val rawReqMap = if (exists) OrderDocumentParser.safeMap(snapshot.get("riderRequest")) else null
                     val rawReqStatus = rawReqMap?.get("status") ?: if (exists) snapshot.get("riderRequestStatus") else null
+
+                    val hasExcludeKey = exists && snapshot.contains("excludeRiderIds")
+                    val rawExcludeObj = if (exists) snapshot.get("excludeRiderIds") else null
+                    val excludeRiderIdsValidForRules = !hasExcludeKey || rawExcludeObj is List<*>
+                    val excludeRiderIdsRawDesc = if (exists) {
+                        AcceptOrderRules.describeRawFirestoreValue(rawExcludeObj, hasExcludeKey)
+                    } else {
+                        "(missing doc)"
+                    }
+                    lastObservedExcludeRiderIds = excludeRiderIdsRawDesc
                     val excludes = if (exists) {
-                        (snapshot.get("excludeRiderIds") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                        (rawExcludeObj as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
                     } else {
                         emptyList()
                     }
-                    val isOnHold = if (exists) (snapshot.getBoolean("onHold") == true) else false
+
+                    val hasOnHoldKey = exists && snapshot.contains("onHold")
+                    val rawOnHoldObj = if (exists) snapshot.get("onHold") else null
+                    val onHoldValidForRules = !hasOnHoldKey || rawOnHoldObj is Boolean
+                    val onHoldRawDesc = if (exists) {
+                        AcceptOrderRules.describeRawFirestoreValue(rawOnHoldObj, hasOnHoldKey)
+                    } else {
+                        "(missing doc)"
+                    }
+                    lastObservedOnHold = onHoldRawDesc
+                    val isOnHold = if (exists) (rawOnHoldObj == true) else false
+
+                    val hasHistoryKey = exists && snapshot.contains("statusHistory")
+                    val rawHistoryObj = if (exists) snapshot.get("statusHistory") else null
+                    lastObservedExistingHistory = if (exists) {
+                        AcceptOrderRules.describeRawFirestoreValue(rawHistoryObj, hasHistoryKey)
+                    } else {
+                        "(missing doc)"
+                    }
 
                     val eval = AcceptOrderRules.evaluateDocument(
                         exists = exists,
@@ -2170,20 +2269,27 @@ class RiderRepository(
                         return@forEach
                     }
 
-                    val cityIdForLookup = exactCityRaw?.trim().orEmpty()
-                    val cityServicesMap = cityIdForLookup.takeIf { it.isNotBlank() }?.let { cid ->
-                        citySnaps[cid]?.takeIf { it.exists() }?.get("services") as? Map<*, *>
-                    }
                     val orderSvcExact = exactServiceRaw ?: ""
+                    val cityIdForLookup = exactCityRaw?.trim().orEmpty()
+                    val citySnap = cityIdForLookup.takeIf { it.isNotBlank() }?.let { citySnaps[it] }
+                    val cityExists = citySnap?.exists() == true
+                    val hasCityServicesKey = cityExists && citySnap!!.contains("services")
+                    val rawCityServicesObj = if (cityExists) citySnap!!.get("services") else null
+                    val cityServicesValidForRules = !cityExists || !hasCityServicesKey || rawCityServicesObj is Map<*, *>
+                    val cityServicesRawDesc = when {
+                        cityIdForLookup.isBlank() -> "(no cityId)"
+                        !cityExists -> "(city doc absent)"
+                        !hasCityServicesKey -> "services=(absent -> defaults true)"
+                        rawCityServicesObj !is Map<*, *> -> AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj, true)
+                        else -> "services[$orderSvcExact]=${AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj[orderSvcExact], rawCityServicesObj.containsKey(orderSvcExact))}"
+                    }
+                    lastObservedCityServices = cityServicesRawDesc
+                    val cityServicesMap = rawCityServicesObj as? Map<*, *>
                     val cityServiceOnVal = if (cityServicesMap == null) {
                         true
                     } else {
                         val rawVal = cityServicesMap[orderSvcExact]
-                        when (rawVal) {
-                            null -> true
-                            is Boolean -> rawVal
-                            else -> false
-                        }
+                        rawVal != false
                     }
                     val isCashOrder = (exactPaymentRaw ?: "").trim().lowercase(Locale.US) in setOf("cod", "cash")
 
@@ -2217,7 +2323,26 @@ class RiderRepository(
                         orderStatus = exactStatusRaw,
                         statusHistoryAtValue = plannedHistoryEntry["at"],
                         orderRiderIdIsNull = riderIdIsNull,
-                        userRole = liveUserRole
+                        userRole = liveUserRole,
+                        userDocExists = userDocExists,
+                        userRoleValidForRules = userRoleValidForRules,
+                        userRoleRawDesc = userRoleRawDesc,
+                        riderDocExists = riderDocExists,
+                        riderStatusValidForRules = riderStatusValidForRules,
+                        riderStatusRawDesc = riderStatusRawDesc,
+                        riderAllowedServicesValidForRules = riderAllowedServicesValidForRules,
+                        riderAllowedServicesRawDesc = lastObservedRiderAllowedServices,
+                        riderAllowedServicesEmptyMeansAll = riderAllowedServicesEmptyMeansAll,
+                        cityServicesValidForRules = cityServicesValidForRules,
+                        cityServicesRawDesc = cityServicesRawDesc,
+                        excludeRiderIdsValidForRules = excludeRiderIdsValidForRules,
+                        excludeRiderIdsRawDesc = excludeRiderIdsRawDesc,
+                        onHoldValidForRules = onHoldValidForRules,
+                        onHoldRawDesc = onHoldRawDesc,
+                        walletBalanceValidNumberForRules = walletBalanceValidNumberForRules,
+                        walletBalanceRawDesc = walletBalanceRawDesc,
+                        orderRiderIdValidTypeForRules = orderRiderIdValidType,
+                        orderRiderIdRawDesc = orderRiderIdRawDesc
                     )
                     lastObservedChecks = checks
 
@@ -2416,7 +2541,15 @@ class RiderRepository(
                     rawPaymentMethod = lastObservedRawPaymentMethod,
                     rawStatus = lastObservedExactStatus,
                     rawCityId = lastObservedRawCityId,
-                    statusHistoryAtType = lastObservedHistoryAtType
+                    statusHistoryAtType = lastObservedHistoryAtType,
+                    rawUserRole = lastObservedUserRole,
+                    rawWalletBalance = lastObservedWalletBalance,
+                    rawExcludeRiderIds = lastObservedExcludeRiderIds,
+                    rawOnHold = lastObservedOnHold,
+                    rawRiderAllowedServices = lastObservedRiderAllowedServices,
+                    rawCityServices = lastObservedCityServices,
+                    rawOrderRiderId = lastObservedOrderRiderId,
+                    rawExistingStatusHistory = lastObservedExistingHistory
                 )
                 onError(errorDetails)
             }

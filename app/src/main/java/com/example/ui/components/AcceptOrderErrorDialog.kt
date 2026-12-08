@@ -113,6 +113,14 @@ fun AcceptOrderErrorDialog(
         appendLine("  order.status: ${formatExactRaw(resolvedRawStatus)}")
         appendLine("  order.cityId: ${formatExactRaw(errorDetails.rawCityId)}")
         appendLine("  statusHistory[new].at type: $resolvedAtType")
+        errorDetails.rawOrderRiderId?.let { appendLine("  order.riderId (raw): $it") }
+        errorDetails.rawExcludeRiderIds?.let { appendLine("  order.excludeRiderIds (raw): $it") }
+        errorDetails.rawOnHold?.let { appendLine("  order.onHold (raw): $it") }
+        errorDetails.rawExistingStatusHistory?.let { appendLine("  order.statusHistory (existing): $it") }
+        errorDetails.rawUserRole?.let { appendLine("  users/{uid}.role (raw): $it") }
+        errorDetails.rawWalletBalance?.let { appendLine("  users/{uid}.walletBalance (raw): $it") }
+        errorDetails.rawRiderAllowedServices?.let { appendLine("  riders/{uid}.allowedServices (raw): $it") }
+        errorDetails.rawCityServices?.let { appendLine("  cities/{cityId}.services (raw): $it") }
         if (errorDetails.checks.isNotEmpty()) {
             appendLine("Checks:")
             errorDetails.checks.forEach { chk ->
@@ -327,6 +335,14 @@ fun AcceptOrderErrorDialog(
                                 RawValueLine("order.status", formatExactRaw(resolvedRawStatus))
                                 RawValueLine("order.cityId", formatExactRaw(errorDetails.rawCityId))
                                 RawValueLine("statusHistory[new].at", resolvedAtType)
+                                errorDetails.rawOrderRiderId?.let { RawValueLine("order.riderId (raw)", it) }
+                                errorDetails.rawExcludeRiderIds?.let { RawValueLine("order.excludeRiderIds (raw)", it) }
+                                errorDetails.rawOnHold?.let { RawValueLine("order.onHold (raw)", it) }
+                                errorDetails.rawExistingStatusHistory?.let { RawValueLine("order.statusHistory (existing)", it) }
+                                errorDetails.rawUserRole?.let { RawValueLine("users/{uid}.role (raw)", it) }
+                                errorDetails.rawWalletBalance?.let { RawValueLine("users/{uid}.walletBalance (raw)", it) }
+                                errorDetails.rawRiderAllowedServices?.let { RawValueLine("riders/{uid}.allowedServices (raw)", it) }
+                                errorDetails.rawCityServices?.let { RawValueLine("cities/{cityId}.services (raw)", it) }
                             }
                         }
 

@@ -1104,7 +1104,78 @@ class OrderDispatchRobolectricTest {
             orderRiderIdIsNull = true
         )
         assertTrue(goodChecks.all { it.passed })
+
+        // Explicit null / wrong Firestore types that pass naive parsing MUST FAIL strict rule checks
+        val strictTypeFailures = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "rider_1",
+            riderStatus = "active",
+            riderAllowedServices = listOf("food"),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "food",
+            orderVehicleType = "",
+            orderCityId = "puerto-princesa",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = true,
+            userWalletBalance = 0.0,
+            orderRiderId = "",
+            orderFulfillment = "delivery",
+            orderPaymentMethod = "cod",
+            orderStatus = "Ready",
+            statusHistoryAtValue = nowTs,
+            orderRiderIdIsNull = false,
+            userRole = null,
+            userDocExists = true,
+            userRoleValidForRules = false,
+            userRoleRawDesc = "null (explicit null)",
+            riderDocExists = true,
+            riderStatusValidForRules = true,
+            riderAllowedServicesValidForRules = false,
+            riderAllowedServicesRawDesc = "null (explicit null)",
+            cityServicesValidForRules = false,
+            cityServicesRawDesc = "null (explicit null)",
+            excludeRiderIdsValidForRules = false,
+            excludeRiderIdsRawDesc = "null (explicit null)",
+            onHoldValidForRules = false,
+            onHoldRawDesc = "null (explicit null)",
+            walletBalanceValidNumberForRules = false,
+            walletBalanceRawDesc = "String(\"0\")"
+        ).associateBy { it.key }
+
+        assertFalse(strictTypeFailures.getValue("rider_status").passed)
+        assertFalse(strictTypeFailures.getValue("allowed_services").passed)
+        assertFalse(strictTypeFailures.getValue("city_service").passed)
+        assertFalse(strictTypeFailures.getValue("exclude_riders").passed)
+        assertFalse(strictTypeFailures.getValue("on_hold").passed)
+        assertFalse(strictTypeFailures.getValue("cod_wallet").passed)
+        assertTrue(strictTypeFailures.getValue("cod_wallet").detail.contains("String(\"0\")"))
+        // Empty string "" for riderId matches updated firestore.rules, whereas whitespace " " fails
+        assertTrue(strictTypeFailures.getValue("rider_id_empty").passed)
+
+        val whitespaceRiderIdCheck = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "rider_1",
+            riderStatus = "active",
+            riderAllowedServices = emptyList(),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "food",
+            orderVehicleType = "",
+            orderCityId = "",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = false,
+            userWalletBalance = 0.0,
+            orderRiderId = " ",
+            orderStatus = "Ready",
+            statusHistoryAtValue = nowTs,
+            orderRiderIdIsNull = false,
+            riderAllowedServicesEmptyMeansAll = true
+        ).associateBy { it.key }
+        assertTrue(whitespaceRiderIdCheck.getValue("allowed_services").passed)
+        assertFalse(whitespaceRiderIdCheck.getValue("rider_id_empty").passed)
     }
 }
+
 
 

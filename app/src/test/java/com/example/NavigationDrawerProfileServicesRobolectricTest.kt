@@ -415,7 +415,11 @@ class NavigationDrawerProfileServicesRobolectricTest {
             rawPaymentMethod = "wallet",
             rawStatus = "Ready",
             rawCityId = "puerto_princesa",
-            statusHistoryAtType = com.example.data.models.StatusHistoryHelper.describeAtType(tsAt)
+            statusHistoryAtType = com.example.data.models.StatusHistoryHelper.describeAtType(tsAt),
+            rawUserRole = "String(\"rider\")",
+            rawWalletBalance = "String(\"0\")",
+            rawExcludeRiderIds = "null (explicit null)",
+            rawOnHold = "Boolean(false)"
         )
 
         composeRule.setContent {
@@ -444,6 +448,9 @@ class NavigationDrawerProfileServicesRobolectricTest {
         composeRule.onNodeWithText("• order.status: \"Ready\"").assertExists()
         composeRule.onNodeWithText("• order.cityId: \"puerto_princesa\"").assertExists()
         composeRule.onNodeWithText("• statusHistory[new].at: Timestamp (Firestore Timestamp)").assertExists()
+        composeRule.onNodeWithText("• users/{uid}.role (raw): String(\"rider\")").assertExists()
+        composeRule.onNodeWithText("• users/{uid}.walletBalance (raw): String(\"0\")").assertExists()
+        composeRule.onNodeWithText("• order.excludeRiderIds (raw): null (explicit null)").assertExists()
     }
 
     @Test

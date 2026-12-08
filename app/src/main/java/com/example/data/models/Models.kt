@@ -614,6 +614,20 @@ object AcceptOrderRules {
         }
     }
 
+    fun describeRawFirestoreValue(raw: Any?, keyPresent: Boolean = true): String {
+        if (!keyPresent) return "(absent)"
+        return when (raw) {
+            null -> "null (explicit null)"
+            is String -> if (raw.isEmpty()) "String(\"\")" else "String(\"$raw\")"
+            is Boolean -> "Boolean($raw)"
+            is Number -> "${raw::class.java.simpleName}($raw)"
+            is com.google.firebase.Timestamp -> "Timestamp(${raw.seconds}s)"
+            is List<*> -> "List(size=${raw.size})"
+            is Map<*, *> -> "Map(size=${raw.size})"
+            else -> "${raw::class.java.simpleName}($raw)"
+        }
+    }
+
     fun resolveAcceptStatusUpdate(
         serviceType: String,
         existingDbStatus: String
@@ -790,18 +804,44 @@ object AcceptOrderRules {
         orderStatus: String? = OrderStepConstants.STATUS_READY,
         statusHistoryAtValue: Any? = com.google.firebase.Timestamp.now(),
         orderRiderIdIsNull: Boolean? = null,
-        userRole: String? = "rider"
+        userRole: String? = "rider",
+        userDocExists: Boolean = true,
+        userRoleValidForRules: Boolean = true,
+        userRoleRawDesc: String? = null,
+        riderDocExists: Boolean = true,
+        riderStatusValidForRules: Boolean = true,
+        riderStatusRawDesc: String? = null,
+        riderAllowedServicesValidForRules: Boolean = true,
+        riderAllowedServicesRawDesc: String? = null,
+        riderAllowedServicesEmptyMeansAll: Boolean = false,
+        cityServicesValidForRules: Boolean = true,
+        cityServicesRawDesc: String? = null,
+        excludeRiderIdsValidForRules: Boolean = true,
+        excludeRiderIdsRawDesc: String? = null,
+        onHoldValidForRules: Boolean = true,
+        onHoldRawDesc: String? = null,
+        walletBalanceValidNumberForRules: Boolean = true,
+        walletBalanceRawDesc: String? = null,
+        orderRiderIdValidTypeForRules: Boolean = true,
+        orderRiderIdRawDesc: String? = null
     ): List<AcceptOrderCheckItem> {
         val normService = OrderStepConstants.normalizeOrderServiceKey(orderServiceType)
             .ifBlank { OrderStepConstants.SERVICE_FOOD }
         val normRiderStatus = riderStatus.trim().lowercase(Locale.US)
         val normUserRole = userRole?.trim()?.lowercase(Locale.US)
-        val roleOk = normUserRole == null || normUserRole == "rider"
-        val statusPassed = normRiderStatus == "active" && roleOk
-        val statusDetail = if (normUserRole == null || normUserRole == "rider") {
-            "riders/$myUid status='${riderStatus.ifBlank { "(missing)" }}'"
-        } else {
-            "Wrong users/$myUid role='$userRole' (must be 'rider'), riders/$myUid status='${riderStatus.ifBlank { "(missing)" }}'"
+        val roleOk = userDocExists && userRoleValidForRules && normUserRole == "rider"
+        val riderActiveOk = riderDocExists && riderStatusValidForRules && normRiderStatus == "active"
+        val statusPassed = riderActiveOk && roleOk
+        val roleLabel = userRoleRawDesc ?: formatExactStoredValue(userRole)
+        val riderStatusLabel = riderStatusRawDesc ?: "'${riderStatus.ifBlank { "(missing)" }}'"
+        val statusDetail = when {
+            !userDocExists -> "Missing users/$myUid document (Firestore requires role='rider')"
+            !userRoleValidForRules || normUserRole != "rider" ->
+                "Wrong users/$myUid role=$roleLabel (Firestore requires 'rider'), riders/$myUid status=$riderStatusLabel"
+            !riderDocExists -> "Missing riders/$myUid document"
+            !riderStatusValidForRules || normRiderStatus != "active" ->
+                "Wrong riders/$myUid status=$riderStatusLabel (must be 'active'), users/$myUid role=$roleLabel"
+            else -> "users/$myUid role=$roleLabel, riders/$myUid status=$riderStatusLabel"
         }
 
         val serviceTypeExactValid = orderServiceType in EXACT_VALID_SERVICE_TYPES
@@ -827,16 +867,27 @@ object AcceptOrderRules {
         }
 
         val normalizedAllowed = OrderStepConstants.normalizeOrderServiceKeys(riderAllowedServices)
-        val allowedPassed = riderAllowedServices.isNotEmpty() && (
-            orderServiceType in riderAllowedServices ||
-                (orderServiceType == OrderStepConstants.SERVICE_REQUEST_RIDER && "instant" in riderAllowedServices) ||
-                (orderServiceType == "instant" && OrderStepConstants.SERVICE_REQUEST_RIDER in riderAllowedServices)
+        val allowedPassed = riderAllowedServicesValidForRules && (
+            (riderAllowedServicesEmptyMeansAll && riderAllowedServices.isEmpty()) ||
+                (riderAllowedServices.isNotEmpty() && (
+                    orderServiceType in riderAllowedServices ||
+                        (orderServiceType == OrderStepConstants.SERVICE_REQUEST_RIDER && "instant" in riderAllowedServices) ||
+                        (orderServiceType == "instant" && OrderStepConstants.SERVICE_REQUEST_RIDER in riderAllowedServices)
+                    ))
             )
         val allowedDetail = when {
-            allowedPassed -> "order.serviceType=${formatExactStoredValue(orderServiceType)} allowed (allowedServices=${riderAllowedServices.joinToString(", ")})"
-            !serviceTypeExactValid -> "order.serviceType=${formatExactStoredValue(orderServiceType)} is not exact lowercase (allowedServices=${riderAllowedServices.joinToString(", ")})"
-            normalizedAllowed.isEmpty() -> "Blocked by admin (allowedServices is empty)"
-            else -> "Missing '$orderServiceType' in allowedServices (${riderAllowedServices.joinToString(", ")})"
+            !riderAllowedServicesValidForRules ->
+                "Wrong Firestore type on riders/$myUid.allowedServices: ${riderAllowedServicesRawDesc ?: "(invalid)"} (must be List or absent)"
+            riderAllowedServicesEmptyMeansAll && riderAllowedServices.isEmpty() ->
+                "riders/$myUid allowedServices=${riderAllowedServicesRawDesc ?: "[] (all allowed)"}"
+            allowedPassed ->
+                "order.serviceType=${formatExactStoredValue(orderServiceType)} allowed (allowedServices=${riderAllowedServices.joinToString(", ")})"
+            !serviceTypeExactValid ->
+                "order.serviceType=${formatExactStoredValue(orderServiceType)} is not exact lowercase (allowedServices=${riderAllowedServices.joinToString(", ")})"
+            normalizedAllowed.isEmpty() ->
+                "Blocked by admin (allowedServices is empty)"
+            else ->
+                "Missing '$orderServiceType' in allowedServices (${riderAllowedServices.joinToString(", ")})"
         }
 
         val effectiveRiderVeh = riderTopLevelVehicleType.trim()
@@ -865,41 +916,76 @@ object AcceptOrderRules {
             }
         }
 
-        val cityDetail = if (orderCityId.isBlank()) {
-            "order.cityId=\"\" (no city restriction on order)"
-        } else if (isCityServiceOn) {
-            "order.cityId=\"$orderCityId\" has service \"$orderServiceType\" enabled"
-        } else {
-            "order.cityId=\"$orderCityId\" has service \"$orderServiceType\" disabled"
+        val cityPassed = cityServicesValidForRules && isCityServiceOn
+        val cityDetail = when {
+            !cityServicesValidForRules ->
+                "Wrong Firestore type on cities/$orderCityId.services: ${cityServicesRawDesc ?: "(invalid)"} (must be Map or absent)"
+            orderCityId.isBlank() ->
+                "order.cityId=\"\" (no city restriction on order)"
+            isCityServiceOn ->
+                "order.cityId=\"$orderCityId\" has service \"$orderServiceType\" enabled${cityServicesRawDesc?.let { " ($it)" }.orEmpty()}"
+            else ->
+                "order.cityId=\"$orderCityId\" has service \"$orderServiceType\" disabled${cityServicesRawDesc?.let { " ($it)" }.orEmpty()}"
         }
 
         val excludedMatch = excludeRiderIds.any { it.trim() == myUid && myUid.isNotBlank() }
-        val notExcludedPassed = !excludedMatch
+        val notExcludedPassed = excludeRiderIdsValidForRules && !excludedMatch
+        val notExcludedDetail = when {
+            !excludeRiderIdsValidForRules ->
+                "Wrong Firestore type on order.excludeRiderIds: ${excludeRiderIdsRawDesc ?: "null"} (Firestore rules crash on null/non-List)"
+            notExcludedPassed ->
+                "Your uid ($myUid) is not excluded (${excludeRiderIdsRawDesc ?: "list=${excludeRiderIds.size}"})"
+            else ->
+                "Your uid ($myUid) is in excludeRiderIds"
+        }
 
-        val notOnHoldPassed = !onHold
+        val notOnHoldPassed = onHoldValidForRules && !onHold
+        val onHoldDetail = when {
+            !onHoldValidForRules ->
+                "Wrong Firestore value on order.onHold: ${onHoldRawDesc ?: "null"} (Firestore rules require Boolean false or absent)"
+            notOnHoldPassed ->
+                "onHold = ${onHoldRawDesc ?: "false"}"
+            else ->
+                "onHold = true"
+        }
 
-        val cashWalletPassed = if (!isCashOrder) {
+        val codPaymentExact = (orderPaymentMethod ?: "").trim() == "cod"
+        val cashWalletPassed = if (!isCashOrder && !codPaymentExact) {
             true
         } else {
-            (userWalletBalance ?: 0.0) >= 0.0
+            walletBalanceValidNumberForRules && (userWalletBalance ?: 0.0) >= 0.0
         }
         val paymentLabel = formatExactStoredValue(orderPaymentMethod)
-        val cashWalletDetail = if (!isCashOrder) {
-            "order.paymentMethod=$paymentLabel (not COD)"
-        } else if (userWalletBalance == null) {
-            "order.paymentMethod=$paymentLabel, users/$myUid walletBalance missing (defaults to 0.0)"
-        } else {
-            "order.paymentMethod=$paymentLabel, users/$myUid walletBalance = ${String.format(Locale.US, "%.2f", userWalletBalance)}"
+        val cashWalletDetail = when {
+            !isCashOrder && !codPaymentExact ->
+                "order.paymentMethod=$paymentLabel (not COD)"
+            !walletBalanceValidNumberForRules ->
+                "Wrong Firestore type on users/$myUid.walletBalance: ${walletBalanceRawDesc ?: "invalid"} (Firestore rules require Number >= 0, not String/null)"
+            userWalletBalance == null ->
+                "order.paymentMethod=$paymentLabel, users/$myUid walletBalance=${walletBalanceRawDesc ?: "(absent -> defaults 0)"}"
+            else ->
+                "order.paymentMethod=$paymentLabel, users/$myUid walletBalance = ${String.format(Locale.US, "%.2f", userWalletBalance)}${walletBalanceRawDesc?.let { " ($it)" }.orEmpty()}"
         }
 
         val cleanOrderRiderId = orderRiderId.trim()
-        val hasEmptyNonNullRiderId = orderRiderIdIsNull == false && cleanOrderRiderId.isEmpty()
-        val riderIdEmptyPassed = !hasEmptyNonNullRiderId && (cleanOrderRiderId.isEmpty() || cleanOrderRiderId == myUid)
+        val hasWhitespaceOnlyRiderId = orderRiderId.isNotEmpty() && cleanOrderRiderId.isEmpty()
+        val hasEmptyStringRiderId = orderRiderIdIsNull == false && orderRiderId.isEmpty()
+        val riderIdEmptyPassed = orderRiderIdValidTypeForRules &&
+            !hasWhitespaceOnlyRiderId &&
+            (cleanOrderRiderId.isEmpty() || cleanOrderRiderId == myUid)
         val riderIdDetail = when {
-            hasEmptyNonNullRiderId -> "Wrong value: order.riderId = \"\" (empty string; Firestore requires null)"
-            cleanOrderRiderId.isEmpty() -> "Empty / null (unassigned)"
-            cleanOrderRiderId == myUid -> "Already assigned to you ($myUid)"
-            else -> "Assigned to another rider ($cleanOrderRiderId)"
+            !orderRiderIdValidTypeForRules ->
+                "Wrong Firestore type on order.riderId: ${orderRiderIdRawDesc ?: "invalid"}"
+            hasWhitespaceOnlyRiderId ->
+                "Wrong value: order.riderId = \"$orderRiderId\" (whitespace; Firestore requires null or \"\")"
+            hasEmptyStringRiderId ->
+                "Empty string \"\" (unassigned; allowed by updated rules, blocked if older rules deployed)"
+            cleanOrderRiderId.isEmpty() ->
+                "Empty / null (unassigned${orderRiderIdRawDesc?.let { ": $it" }.orEmpty()})"
+            cleanOrderRiderId == myUid ->
+                "Already assigned to you ($myUid)"
+            else ->
+                "Assigned to another rider ($cleanOrderRiderId)"
         }
 
         val atIsTimestamp = StatusHistoryHelper.isTimestampAt(statusHistoryAtValue)
@@ -945,20 +1031,20 @@ object AcceptOrderRules {
             AcceptOrderCheckItem(
                 key = "city_service",
                 label = "City service is on",
-                passed = isCityServiceOn,
+                passed = cityPassed,
                 detail = cityDetail
             ),
             AcceptOrderCheckItem(
                 key = "exclude_riders",
                 label = "Not in excludeRiderIds",
                 passed = notExcludedPassed,
-                detail = if (notExcludedPassed) "Your uid ($myUid) is not excluded" else "Your uid ($myUid) is in excludeRiderIds"
+                detail = notExcludedDetail
             ),
             AcceptOrderCheckItem(
                 key = "on_hold",
                 label = "Order onHold is false",
                 passed = notOnHoldPassed,
-                detail = if (notOnHoldPassed) "onHold = false" else "onHold = true"
+                detail = onHoldDetail
             ),
             AcceptOrderCheckItem(
                 key = "cod_wallet",
@@ -2045,7 +2131,15 @@ data class AcceptOrderErrorDetails(
     val rawPaymentMethod: String? = null,
     val rawStatus: String? = null,
     val rawCityId: String? = null,
-    val statusHistoryAtType: String = ""
+    val statusHistoryAtType: String = "",
+    val rawUserRole: String? = null,
+    val rawWalletBalance: String? = null,
+    val rawExcludeRiderIds: String? = null,
+    val rawOnHold: String? = null,
+    val rawRiderAllowedServices: String? = null,
+    val rawCityServices: String? = null,
+    val rawOrderRiderId: String? = null,
+    val rawExistingStatusHistory: String? = null
 )
 
 data class OfferLogEntry(
