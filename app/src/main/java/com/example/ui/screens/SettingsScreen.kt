@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.BuildConfig
 import com.example.ui.theme.DelivioRed
 import com.example.util.CrashReportEntry
 import com.example.util.CrashReportStore
@@ -44,7 +46,9 @@ import java.util.Locale
 fun SettingsScreen(
     viewModel: RiderViewModel,
     onBack: () -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    onOpenConnectionTest: () -> Unit = {},
+    showConnectionTest: Boolean = BuildConfig.DEBUG
 ) {
     val context = LocalContext.current
     val isDarkMode by viewModel.isDarkMode.collectAsState()
@@ -255,6 +259,46 @@ fun SettingsScreen(
                         ) {
                             Text("Active Region", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("Puerto Princesa, Palawan (PH)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        if (showConnectionTest) {
+                            HorizontalDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clickable(onClick = onOpenConnectionTest)
+                                    .padding(vertical = 4.dp)
+                                    .testTag("connection_test_row"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.NetworkCheck,
+                                        contentDescription = "Connection test",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text("Connection test", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text(
+                                            "Debug self-test for Auth, FirebaseApp, Firestore & rules",
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open connection test",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
 
                         HorizontalDivider()

@@ -34,6 +34,7 @@ object NavRoutes {
     const val RESOURCES_TUTORIALS = "resources/tutorials"
     const val TIERS = "resources/tiers"
     const val SETTINGS = "settings"
+    const val CONNECTION_TEST = "connection_test"
     const val SUPPORT = "support"
     const val REPORT_ISSUE = "report_issue"
     const val SUPPORT_CHAT_BASE = "support_chat"
@@ -54,6 +55,17 @@ fun AppNavigation(
     val context = LocalContext.current
 
     var isDrawerOpen by remember { mutableStateOf(false) }
+    var wasLoggedIn by remember { mutableStateOf(isLoggedIn) }
+
+    LaunchedEffect(isLoggedIn) {
+        if (wasLoggedIn && !isLoggedIn) {
+            isDrawerOpen = false
+            navController.navigate(NavRoutes.LOGIN) {
+                popUpTo(0) { inclusive = true }
+            }
+        }
+        wasLoggedIn = isLoggedIn
+    }
 
     val startDestination = if (isLoggedIn) NavRoutes.MAIN_MAP else NavRoutes.LOGIN
 
@@ -211,8 +223,22 @@ fun AppNavigation(
                         navController.navigate(NavRoutes.LOGIN) {
                             popUpTo(0) { inclusive = true }
                         }
+                    },
+                    onOpenConnectionTest = {
+                        if (com.example.BuildConfig.DEBUG) {
+                            navController.navigate(NavRoutes.CONNECTION_TEST)
+                        }
                     }
                 )
+            }
+
+            if (com.example.BuildConfig.DEBUG) {
+                composable(NavRoutes.CONNECTION_TEST) {
+                    ConnectionTestScreen(
+                        viewModel = viewModel,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
 
             composable(NavRoutes.SUPPORT) {

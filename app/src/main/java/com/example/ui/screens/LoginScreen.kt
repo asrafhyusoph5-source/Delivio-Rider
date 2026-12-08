@@ -49,6 +49,7 @@ fun LoginScreen(
     val isBlockedMsg by viewModel.isBlocked.collectAsState()
     val isAuthLoading by viewModel.isAuthLoading.collectAsState()
     val snackbarMsg by viewModel.snackbarMessage.collectAsState()
+    val authSessionNotice by viewModel.authSessionNotice.collectAsState()
     val isLoggedIn by viewModel.isLoggedIn.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -134,6 +135,49 @@ fun LoginScreen(
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        if (!authSessionNotice.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = DelivioRed.copy(alpha = 0.12f)
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("auth_session_notice_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = "Session expired",
+                                        tint = DelivioRed
+                                    )
+                                    Text(
+                                        text = authSessionNotice.orEmpty(),
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { viewModel.clearAuthSessionNotice() },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss notice",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
                         Spacer(modifier = Modifier.height(28.dp))
 

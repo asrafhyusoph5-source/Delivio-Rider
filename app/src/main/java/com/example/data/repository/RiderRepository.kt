@@ -33,8 +33,10 @@ class RiderRepository(
 ) {
 
     private val auth: FirebaseAuth by lazy {
-        val ctx = appContext ?: com.example.DelivioApplication.appContextOrNull
-        if (ctx != null) com.example.data.firebase.FirebaseClientProvider.getAuth(ctx) else FirebaseAuth.getInstance()
+        val ctx = checkNotNull(appContext ?: com.example.DelivioApplication.appContextOrNull) {
+            "Application Context is required to initialize FirebaseAuth"
+        }
+        com.example.data.firebase.FirebaseClientProvider.getAuth(ctx)
     }
     private val db: FirebaseFirestore by lazy {
         val ctx = checkNotNull(appContext ?: com.example.DelivioApplication.appContextOrNull) {
@@ -153,6 +155,96 @@ class RiderRepository(
 
     private val _walletLoadError = MutableStateFlow<String?>(null)
     val walletLoadError: StateFlow<String?> = _walletLoadError.asStateFlow()
+
+    private val _authSessionExpiredEvent = MutableStateFlow<String?>(null)
+    val authSessionExpiredEvent: StateFlow<String?> = _authSessionExpiredEvent.asStateFlow()
+
+    fun clearAuthSessionExpiredEvent() {
+        _authSessionExpiredEvent.value = null
+    }
+
+    data class AuthSessionCheckResult(
+        val ok: Boolean,
+        val uid: String = "",
+        val tokenObtained: Boolean = false,
+        val wasRefreshed: Boolean = false,
+        val errorMessage: String? = null
+    )
+
+    fun ensureValidAuthToken(forceRefresh: Boolean = false, signOutOnFailure: Boolean = true): AuthSessionCheckResult {
+        val user = auth.currentUser
+        if (user == null || user.uid.isBlank()) {
+            val msg = "Your sign-in session ended. Please sign in again."
+            if (signOutOnFailure) {
+                stopListening()
+                _authSessionExpiredEvent.value = msg
+            }
+            return AuthSessionCheckResult(ok = false, errorMessage = "FirebaseAuth.currentUser is null")
+        }
+
+        val uid = user.uid
+        var needsRefresh = forceRefresh
+        if (!needsRefresh) {
+            try {
+                val cached = Tasks.await(user.getIdToken(false))
+                val tok = cached?.token
+                val expMs = (cached?.expirationTimestamp ?: 0L) * 1000L
+                val isExpiringSoon = expMs > 0L && expMs <= System.currentTimeMillis() + 60_000L
+                if (tok.isNullOrBlank() || isExpiringSoon) {
+                    needsRefresh = true
+                }
+            } catch (_: Exception) {
+                needsRefresh = true
+            }
+        }
+
+        if (!needsRefresh) {
+            return AuthSessionCheckResult(ok = true, uid = uid, tokenObtained = true, wasRefreshed = false)
+        }
+
+        return try {
+            val refreshed = Tasks.await(user.getIdToken(true))
+            val tok = refreshed?.token
+            if (!tok.isNullOrBlank()) {
+                AuthSessionCheckResult(ok = true, uid = uid, tokenObtained = true, wasRefreshed = true)
+            } else {
+                val msg = "Your authentication token is empty or expired. Please sign in again."
+                if (signOutOnFailure) {
+                    stopListening()
+                    _authSessionExpiredEvent.value = msg
+                }
+                AuthSessionCheckResult(ok = false, uid = uid, errorMessage = msg)
+            }
+        } catch (e: Exception) {
+            val root = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+            val reason = root.message ?: root.localizedMessage ?: "Token refresh failed"
+            val msg = "Your sign-in token expired ($reason). Please sign in again."
+            android.util.Log.e("ACCEPT", "getIdToken(true) failed for uid=$uid: $reason", root)
+            if (signOutOnFailure) {
+                stopListening()
+                _authSessionExpiredEvent.value = msg
+            }
+            AuthSessionCheckResult(ok = false, uid = uid, errorMessage = msg)
+        }
+    }
+
+    fun runConnectionSelfTest(manualOrderId: String? = null): com.example.data.firebase.ConnectionSelfTestReport {
+        val ctx = checkNotNull(appContext ?: com.example.DelivioApplication.appContextOrNull) {
+            "Application Context is required for connection self-test"
+        }
+        val targetOrder = _incomingOfferBundle.value?.orders?.firstOrNull()
+            ?: _incomingOffer.value
+            ?: _candidateOrders.value.firstOrNull()
+            ?: _activeOrders.value.firstOrNull()
+        return com.example.data.firebase.ConnectionSelfTestRunner.run(
+            context = ctx,
+            repoAuth = auth,
+            repoDb = db,
+            targetOrder = targetOrder,
+            manualOrderId = manualOrderId,
+            currentRider = _rider.value
+        )
+    }
 
     private val _riderTransactions = MutableStateFlow<List<WalletTransaction>>(emptyList())
     private val _customerTransactions = MutableStateFlow<List<WalletTransaction>>(emptyList())
@@ -723,6 +815,13 @@ class RiderRepository(
     }
 
     fun startListeningForRider(uid: String, userPrefs: UserPreferencesRepository) {
+        val signedInUid = auth.currentUser?.uid
+        if (signedInUid.isNullOrBlank() || signedInUid != uid) {
+            android.util.Log.w("RiderRepository", "Refusing to start Firestore listeners: auth.currentUser uid='$signedInUid' != '$uid'")
+            stopListening()
+            _authSessionExpiredEvent.value = "Sign-in is required before starting live dispatch. Please sign in again."
+            return
+        }
         stopListening()
         activeSessionUid = uid
         activeUserPrefs = userPrefs
@@ -1855,13 +1954,22 @@ class RiderRepository(
         onError: (AcceptOrderErrorDetails) -> Unit
     ) {
         val currentRider = _rider.value
-        val authUid = auth.currentUser?.uid ?: currentRider?.uid ?: ""
+        val currentUser = auth.currentUser
+        val authUid = currentUser?.uid ?: ""
         val firstOrder = bundle.orders.firstOrNull()
         val initialExactStatus = firstOrder?.status
         val initialRawStatus = AcceptOrderRules.formatRawStatus(initialExactStatus)
 
         if (currentRider == null || authUid.isEmpty()) {
-            val shortMsg = "Rider profile or FirebaseAuth session is not ready"
+            val shortMsg = if (authUid.isEmpty()) {
+                "FirebaseAuth.currentUser is null. Signed out — please sign in again."
+            } else {
+                "Rider profile is not ready yet"
+            }
+            if (authUid.isEmpty()) {
+                stopListening()
+                _authSessionExpiredEvent.value = "Your sign-in session ended. Please sign in again."
+            }
             onError(
                 AcceptOrderErrorDetails(
                     exceptionMessage = shortMsg,
@@ -2027,6 +2135,34 @@ class RiderRepository(
         val dispatchSnapshot = _dispatchSettings.value
 
         scope.launch(Dispatchers.IO) {
+            val tokenCheck = ensureValidAuthToken(forceRefresh = false, signOutOnFailure = true)
+            if (!tokenCheck.ok) {
+                releaseAcceptLock()
+                _incomingOfferBundle.value = null
+                _incomingOffer.value = null
+                val errMsg = tokenCheck.errorMessage ?: "Authentication token expired. Please sign in again."
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onError(
+                        AcceptOrderErrorDetails(
+                            exceptionMessage = errMsg,
+                            orderId = firstOrder?.id ?: bundle.id,
+                            currentStatus = initialRawStatus,
+                            authUid = authUid,
+                            fieldsWritten = emptyMap(),
+                            shortMessage = errMsg,
+                            rawServiceType = firstOrder?.serviceType,
+                            rawVehicleType = firstOrder?.vehicleType,
+                            rawFulfillment = firstOrder?.fulfillment,
+                            rawPaymentMethod = firstOrder?.paymentMethod,
+                            rawStatus = initialExactStatus,
+                            rawCityId = firstOrder?.cityId,
+                            statusHistoryAtType = "Not written (auth token invalid)"
+                        )
+                    )
+                }
+                return@launch
+            }
+
             val computedQuotesByOrderId = bundle.orders.mapIndexed { idx, ord ->
                 val rank = startingIndex + idx
                 val pickupKm = if (riderLocAtAccept != null &&
@@ -5259,8 +5395,8 @@ class RiderRepository(
 
     fun checkAndCreateSessionClaimsForEndedBookedSessions() {
         val currentRider = _rider.value
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: currentRider?.uid ?: return
-        if (uid.isBlank()) return
+        val uid = auth.currentUser?.uid ?: return
+        if (uid.isBlank() || activeSessionUid != uid) return
 
         val now = System.currentTimeMillis()
         val bookedMap = _bookedSessionsById.value
@@ -5545,8 +5681,8 @@ class RiderRepository(
 
     fun processPendingCodLedgerQueue() {
         val prefs = activeUserPrefs ?: return
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: _rider.value?.uid ?: return
-        if (uid.isBlank()) return
+        val uid = auth.currentUser?.uid ?: return
+        if (uid.isBlank() || activeSessionUid != uid) return
         val entries = prefs.pendingCodLedgerEntries.value.filter { it.riderId == uid }
         if (entries.isEmpty()) {
             _isSyncingWallet.value = false

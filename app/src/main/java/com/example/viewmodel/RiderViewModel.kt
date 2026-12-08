@@ -321,6 +321,45 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         _acceptOrderError.value = null
     }
 
+    // Auth Session Expiry / Re-Auth Notice
+    private val _authSessionNotice = MutableStateFlow<String?>(null)
+    val authSessionNotice: StateFlow<String?> = _authSessionNotice.asStateFlow()
+
+    fun clearAuthSessionNotice() {
+        _authSessionNotice.value = null
+    }
+
+    // Connection Self-Test State (Debug builds)
+    private val _connectionTestReport = MutableStateFlow<com.example.data.firebase.ConnectionSelfTestReport?>(null)
+    val connectionTestReport: StateFlow<com.example.data.firebase.ConnectionSelfTestReport?> = _connectionTestReport.asStateFlow()
+
+    private val _isConnectionTestRunning = MutableStateFlow(false)
+    val isConnectionTestRunning: StateFlow<Boolean> = _isConnectionTestRunning.asStateFlow()
+
+    fun runConnectionSelfTest(manualOrderId: String? = null) {
+        if (_isConnectionTestRunning.value) return
+        _isConnectionTestRunning.value = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val report = try {
+                riderRepository.runConnectionSelfTest(manualOrderId)
+            } catch (t: Throwable) {
+                com.example.data.firebase.ConnectionSelfTestReport(
+                    authUid = auth.currentUser?.uid,
+                    checks = listOf(
+                        com.example.data.firebase.ConnectionCheckResult(
+                            key = "runner_exception",
+                            title = "Self-test execution",
+                            status = com.example.data.firebase.ConnectionCheckStatus.FAIL,
+                            summary = t.localizedMessage ?: t.javaClass.simpleName
+                        )
+                    )
+                )
+            }
+            _connectionTestReport.value = report
+            _isConnectionTestRunning.value = false
+        }
+    }
+
     // Notifications & Inbox
     val notifications: StateFlow<List<MessageNotification>> = inboxMessages
     val unreadNotificationCount: StateFlow<Int> = inboxMessages.map { list ->
@@ -817,14 +856,47 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     val completedDeliveryOrder: StateFlow<Order?> = _completedDeliveryOrder.asStateFlow()
 
     init {
-        try {
-            auth.currentUser?.let { user ->
-                _signedInUserEmail.value = user.email ?: ""
-                _signedInUserName.value = user.displayName ?: ""
-                checkUserRoleAndListen(user.uid)
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val user = auth.currentUser
+                if (user != null) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        _isAuthLoading.value = true
+                    }
+                    val tokenCheck = riderRepository.ensureValidAuthToken(forceRefresh = false, signOutOnFailure = false)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        if (tokenCheck.ok && auth.currentUser?.uid == user.uid) {
+                            _signedInUserEmail.value = user.email ?: ""
+                            _signedInUserName.value = user.displayName ?: ""
+                            checkUserRoleAndListen(user.uid)
+                        } else {
+                            val msg = tokenCheck.errorMessage ?: "Your previous session expired. Please sign in again."
+                            logout {
+                                _authSessionNotice.value = msg
+                                showSnackbar(msg)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    _isAuthLoading.value = false
+                    _isLoggedIn.value = false
+                }
             }
-        } catch (_: Throwable) {
-            _isLoggedIn.value = false
+        }
+        viewModelScope.launch {
+            try {
+                riderRepository.authSessionExpiredEvent.collect { expiredMsg ->
+                    expiredMsg?.let { msg ->
+                        riderRepository.clearAuthSessionExpiredEvent()
+                        logout {
+                            _authSessionNotice.value = msg
+                            showSnackbar(msg)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
         }
         viewModelScope.launch {
             try {
@@ -942,6 +1014,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     // CHECK USER ROLE & STATUS
     fun checkUserRoleAndListen(uid: String) {
+        val currentUser = auth.currentUser
+        if (currentUser == null || currentUser.uid != uid || uid.isBlank()) {
+            _isAuthLoading.value = false
+            _isLoggedIn.value = false
+            _isBlocked.value = "Authentication required. Please sign in again."
+            riderRepository.stopListening()
+            return
+        }
         _isAuthLoading.value = true
         db.collection("users").document(uid).get()
             .addOnSuccessListener { userDoc ->
@@ -1043,19 +1123,38 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (!ensureFirebaseConfigured()) return
 
         _isAuthLoading.value = true
+        _authSessionNotice.value = null
         auth.signInWithEmailAndPassword(email.trim(), pass.trim())
             .addOnSuccessListener { authResult ->
-                val user = authResult.user
+                val user = auth.currentUser ?: authResult.user
                 val uid = user?.uid
-                if (uid == null) {
+                if (user == null || uid.isNullOrBlank()) {
                     _isAuthLoading.value = false
-                    showSnackbar("Login failed: missing user ID")
+                    showSnackbar("Login failed: missing user session")
                     return@addOnSuccessListener
                 }
-                _signedInUserEmail.value = user.email ?: ""
-                _signedInUserName.value = user.displayName ?: ""
-                checkUserRoleAndListen(uid)
-                onSuccess()
+                user.getIdToken(true)
+                    .addOnSuccessListener { tokenResult ->
+                        if (tokenResult?.token.isNullOrBlank()) {
+                            auth.signOut()
+                            _isAuthLoading.value = false
+                            val msg = "Sign-in finished without an ID token. Please try signing in again."
+                            _authSessionNotice.value = msg
+                            showSnackbar(msg)
+                            return@addOnSuccessListener
+                        }
+                        _signedInUserEmail.value = user.email ?: ""
+                        _signedInUserName.value = user.displayName ?: ""
+                        checkUserRoleAndListen(uid)
+                        onSuccess()
+                    }
+                    .addOnFailureListener { tokenErr ->
+                        auth.signOut()
+                        _isAuthLoading.value = false
+                        val msg = "Failed to verify auth token (${tokenErr.localizedMessage ?: "unknown error"}). Please sign in again."
+                        _authSessionNotice.value = msg
+                        showSnackbar(msg)
+                    }
             }
             .addOnFailureListener {
                 _isAuthLoading.value = false
@@ -1107,8 +1206,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         _isAuthLoading.value = true
         auth.createUserWithEmailAndPassword(email.trim(), pass.trim())
             .addOnSuccessListener { authResult ->
-                val uid = authResult.user?.uid
-                if (uid == null) {
+                val user = auth.currentUser ?: authResult.user
+                val uid = user?.uid
+                if (user == null || uid.isNullOrBlank()) {
                     _isAuthLoading.value = false
                     showSnackbar("Registration failed: missing user ID")
                     return@addOnSuccessListener
@@ -1142,16 +1242,23 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                     "submittedAt" to FieldValue.serverTimestamp()
                 )
 
-                db.collection("riderApplications").document(uid).set(applicationData)
+                user.getIdToken(true)
                     .addOnSuccessListener {
-                        _isAuthLoading.value = false
-                        showSnackbar("Application submitted. Wait for admin approval.")
-                        checkUserRoleAndListen(uid)
-                        onSuccess()
+                        db.collection("riderApplications").document(uid).set(applicationData)
+                            .addOnSuccessListener {
+                                _isAuthLoading.value = false
+                                showSnackbar("Application submitted. Wait for admin approval.")
+                                checkUserRoleAndListen(uid)
+                                onSuccess()
+                            }
+                            .addOnFailureListener {
+                                _isAuthLoading.value = false
+                                showSnackbar("Application saved with error: ${it.localizedMessage}")
+                            }
                     }
-                    .addOnFailureListener {
+                    .addOnFailureListener { tokenErr ->
                         _isAuthLoading.value = false
-                        showSnackbar("Application saved with error: ${it.localizedMessage}")
+                        showSnackbar("Auth token error before saving application: ${tokenErr.localizedMessage}")
                     }
             }
             .addOnFailureListener {

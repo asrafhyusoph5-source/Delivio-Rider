@@ -100,7 +100,7 @@ class RiderLocationService : Service() {
         RiderLocationTracker.updateLocation(loc.latitude, loc.longitude)
 
         // Write to Firestore riders/{uid}.location
-        val uid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
+        val uid = try { com.example.data.firebase.FirebaseClientProvider.getAuth(this).currentUser?.uid } catch (_: Exception) { null }
         if (uid != null) {
             val db = com.example.data.firebase.FirebaseClientProvider.getFirestore(this)
             val locData = mapOf(
