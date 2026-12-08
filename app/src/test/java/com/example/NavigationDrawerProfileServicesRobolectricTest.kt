@@ -419,7 +419,22 @@ class NavigationDrawerProfileServicesRobolectricTest {
             rawUserRole = "String(\"rider\")",
             rawWalletBalance = "String(\"0\")",
             rawExcludeRiderIds = "null (explicit null)",
-            rawOnHold = "Boolean(false)"
+            rawOnHold = "Boolean(false)",
+            writesInAccept = listOf(
+                com.example.data.models.AcceptWriteRecord(
+                    path = "orders/ord_99",
+                    operation = "update",
+                    fields = listOf("riderId", "statusHistory", "updatedAt"),
+                    status = com.example.data.models.AcceptWriteStatus.PASS
+                ),
+                com.example.data.models.AcceptWriteRecord(
+                    path = "riders/rider_1/offerLog/ord_99",
+                    operation = "create",
+                    fields = listOf("orderId", "outcome", "at"),
+                    status = com.example.data.models.AcceptWriteStatus.DENIED,
+                    errorMessage = "PERMISSION_DENIED: Missing or insufficient permissions."
+                )
+            )
         )
 
         composeRule.setContent {
@@ -438,8 +453,17 @@ class NavigationDrawerProfileServicesRobolectricTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("accept_order_error_details_view").assertIsDisplayed()
-        composeRule.onNodeWithTag("accept_check_vehicle_match").assertIsDisplayed()
-        composeRule.onNodeWithTag("accept_check_allowed_services").assertIsDisplayed()
+        composeRule.onNodeWithTag("accept_error_writes_header").assertIsDisplayed()
+        composeRule.onNodeWithText("Writes in this accept").assertIsDisplayed()
+        composeRule.onNodeWithTag("accept_error_denied_paths_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("Denied path: riders/rider_1/offerLog/ord_99").assertIsDisplayed()
+        composeRule.onNodeWithTag("accept_write_row_0").assertIsDisplayed()
+        composeRule.onNodeWithTag("accept_write_row_1").assertIsDisplayed()
+        composeRule.onNodeWithText("orders/ord_99").assertExists()
+        composeRule.onNodeWithText("riders/rider_1/offerLog/ord_99").assertExists()
+        composeRule.onNodeWithText("Error: PERMISSION_DENIED: Missing or insufficient permissions.").assertExists()
+        composeRule.onNodeWithTag("accept_check_vehicle_match").assertExists()
+        composeRule.onNodeWithTag("accept_check_allowed_services").assertExists()
         composeRule.onNodeWithTag("accept_error_raw_values_card").assertExists()
         composeRule.onNodeWithText("• order.serviceType: \"taxi\"").assertExists()
         composeRule.onNodeWithText("• order.vehicleType: \"car4\"").assertExists()

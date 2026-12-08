@@ -1175,6 +1175,44 @@ class OrderDispatchRobolectricTest {
         assertTrue(whitespaceRiderIdCheck.getValue("allowed_services").passed)
         assertFalse(whitespaceRiderIdCheck.getValue("rider_id_empty").passed)
     }
+
+    @Test
+    fun `offerLog rules build create payload and finalOutcome-only update payload with strict rider self-write allowlist`() {
+        assertEquals(
+            setOf("phone", "isOnline", "location", "activeServices", "lastSeenAt", "settings"),
+            com.example.data.models.OfferLogRules.ALLOWED_RIDER_SELF_WRITE_FIELDS
+        )
+        assertFalse("allowedServices" in com.example.data.models.OfferLogRules.ALLOWED_RIDER_SELF_WRITE_FIELDS)
+        assertFalse("status" in com.example.data.models.OfferLogRules.ALLOWED_RIDER_SELF_WRITE_FIELDS)
+        assertFalse("vehicleType" in com.example.data.models.OfferLogRules.ALLOWED_RIDER_SELF_WRITE_FIELDS)
+
+        val nowTs = com.google.firebase.Timestamp.now()
+        val createMap = com.example.data.models.OfferLogRules.buildCreatePayload(
+            orderId = "ord_food_1",
+            serviceType = "food",
+            outcome = "accepted",
+            timerSeconds = 30,
+            atValue = com.google.firebase.firestore.FieldValue.serverTimestamp(),
+            offeredAtValue = nowTs,
+            expiresAtValue = nowTs
+        )
+        assertEquals("ord_food_1", createMap["orderId"])
+        assertEquals("food", createMap["serviceType"])
+        assertEquals("accepted", createMap["outcome"])
+        assertEquals(30, createMap["timerSeconds"])
+        assertEquals(nowTs, createMap["offeredAt"])
+        assertEquals(nowTs, createMap["expiresAt"])
+
+        val finalUpdate = com.example.data.models.OfferLogRules.buildFinalOutcomeUpdatePayload(
+            finalOutcome = "completed",
+            finalAtValue = com.google.firebase.firestore.FieldValue.serverTimestamp()
+        )
+        assertEquals(
+            com.example.data.models.OfferLogRules.ALLOWED_OFFER_LOG_UPDATE_FIELDS,
+            finalUpdate.keys
+        )
+        assertEquals("completed", finalUpdate["finalOutcome"])
+    }
 }
 
 

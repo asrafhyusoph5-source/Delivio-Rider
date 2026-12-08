@@ -2110,6 +2110,68 @@ data class WalletTransaction(
     }
 }
 
+enum class AcceptWriteStatus {
+    PASS,
+    DENIED
+}
+
+data class AcceptWriteRecord(
+    val path: String,
+    val operation: String,
+    val fields: List<String> = emptyList(),
+    val status: AcceptWriteStatus,
+    val errorMessage: String = ""
+)
+
+object OfferLogRules {
+    val ALLOWED_RIDER_SELF_WRITE_FIELDS = setOf(
+        "phone",
+        "isOnline",
+        "location",
+        "activeServices",
+        "lastSeenAt",
+        "settings"
+    )
+
+    val ALLOWED_OFFER_LOG_UPDATE_FIELDS = setOf(
+        "finalOutcome",
+        "finalAt"
+    )
+
+    fun buildCreatePayload(
+        orderId: String,
+        serviceType: String,
+        outcome: String,
+        timerSeconds: Int,
+        atValue: Any,
+        offeredAtValue: Any? = null,
+        expiresAtValue: Any? = null
+    ): Map<String, Any> {
+        val data = linkedMapOf<String, Any>(
+            "orderId" to orderId,
+            "serviceType" to serviceType,
+            "outcome" to outcome,
+            "timerSeconds" to timerSeconds,
+            "at" to atValue
+        )
+        if (offeredAtValue != null) {
+            data["offeredAt"] = offeredAtValue
+        }
+        if (expiresAtValue != null) {
+            data["expiresAt"] = expiresAtValue
+        }
+        return data
+    }
+
+    fun buildFinalOutcomeUpdatePayload(
+        finalOutcome: String,
+        finalAtValue: Any
+    ): Map<String, Any> = linkedMapOf(
+        "finalOutcome" to finalOutcome,
+        "finalAt" to finalAtValue
+    )
+}
+
 data class AcceptOrderCheckItem(
     val key: String,
     val label: String,
@@ -2139,7 +2201,8 @@ data class AcceptOrderErrorDetails(
     val rawRiderAllowedServices: String? = null,
     val rawCityServices: String? = null,
     val rawOrderRiderId: String? = null,
-    val rawExistingStatusHistory: String? = null
+    val rawExistingStatusHistory: String? = null,
+    val writesInAccept: List<AcceptWriteRecord> = emptyList()
 )
 
 data class OfferLogEntry(

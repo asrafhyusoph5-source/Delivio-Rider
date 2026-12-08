@@ -109,23 +109,29 @@ class RiderLocationService : Service() {
                 "updatedAt" to FieldValue.serverTimestamp()
             )
 
-            db.collection("riders").document(uid).update(
-                "location", locData,
-                "lastSeenAt", FieldValue.serverTimestamp()
-            ).addOnFailureListener {
-                // If document does not exist yet or merge is safer
-                db.collection("riders").document(uid).set(
-                    mapOf("location" to locData, "lastSeenAt" to FieldValue.serverTimestamp()),
-                    com.google.firebase.firestore.SetOptions.merge()
-                )
+            try {
+                db.collection("riders").document(uid).update(
+                    "location", locData,
+                    "lastSeenAt", FieldValue.serverTimestamp()
+                ).addOnFailureListener { e ->
+                    android.util.Log.w("RiderLocationService", "Skipped riders/$uid location update: ${e.message}")
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("RiderLocationService", "Error updating riders/$uid location: ${e.message}")
             }
 
             // While on an order also write orders.riderLocation
             val activeOrders = RiderLocationTracker.activeOrderIds.value
             for (orderId in activeOrders) {
-                db.collection("orders").document(orderId).update(
-                    "riderLocation", locData
-                )
+                try {
+                    db.collection("orders").document(orderId).update(
+                        "riderLocation", locData
+                    ).addOnFailureListener { e ->
+                        android.util.Log.w("RiderLocationService", "Skipped orders/$orderId riderLocation update: ${e.message}")
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w("RiderLocationService", "Error updating orders/$orderId riderLocation: ${e.message}")
+                }
             }
         }
     }

@@ -31,6 +31,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.AcceptOrderCheckItem
 import com.example.data.models.AcceptOrderErrorDetails
 import com.example.data.models.AcceptOrderRules
+import com.example.data.models.AcceptWriteRecord
+import com.example.data.models.AcceptWriteStatus
 import com.example.ui.theme.DelivioGreenDark
 import com.example.ui.theme.DelivioRed
 
@@ -126,6 +128,20 @@ fun AcceptOrderErrorDialog(
             errorDetails.checks.forEach { chk ->
                 val badge = if (chk.passed) "PASS" else "FAIL"
                 appendLine("  [$badge] ${chk.label}: ${chk.detail}")
+            }
+        }
+        appendLine("Writes in this accept:")
+        if (errorDetails.writesInAccept.isEmpty()) {
+            appendLine("  (none executed; blocked before write)")
+        } else {
+            val deniedWrites = errorDetails.writesInAccept.filter { it.status == AcceptWriteStatus.DENIED }
+            if (deniedWrites.isNotEmpty()) {
+                appendLine("  Denied path(s): ${deniedWrites.joinToString(", ") { it.path }}")
+            }
+            errorDetails.writesInAccept.forEach { w ->
+                val badge = if (w.status == AcceptWriteStatus.PASS) "PASS" else "DENIED"
+                val errSuffix = if (w.errorMessage.isNotBlank()) " | error: ${w.errorMessage}" else ""
+                appendLine("  [$badge] ${w.operation} ${w.path} (fields: ${w.fields.joinToString(", ")})$errSuffix")
             }
         }
         appendLine("Fields Written Map:")
@@ -259,6 +275,58 @@ fun AcceptOrderErrorDialog(
                             .verticalScroll(scrollState),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Text(
+                            text = "Writes in this accept",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("accept_error_writes_header")
+                        )
+                        if (errorDetails.writesInAccept.isEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("accept_error_writes_empty")
+                            ) {
+                                Text(
+                                    text = "No Firestore write ran (blocked by local check before write).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        } else {
+                            val deniedWrites = errorDetails.writesInAccept.filter { it.status == AcceptWriteStatus.DENIED }
+                            if (deniedWrites.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = DelivioRed.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, DelivioRed.copy(alpha = 0.6f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("accept_error_denied_paths_banner")
+                                ) {
+                                    Text(
+                                        text = "Denied path: ${deniedWrites.joinToString(", ") { it.path }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = DelivioRed,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                            errorDetails.writesInAccept.forEachIndexed { idx, writeRec ->
+                                AcceptWriteRow(
+                                    record = writeRec,
+                                    index = idx
+                                )
+                            }
+                        }
+
                         if (errorDetails.checks.isNotEmpty()) {
                             val sortedChecks = remember(errorDetails.checks) {
                                 errorDetails.checks.sortedBy { it.passed }
@@ -517,6 +585,67 @@ private fun DetailRow(
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
             )
+        }
+    }
+}
+
+@Composable
+private fun AcceptWriteRow(
+    record: AcceptWriteRecord,
+    index: Int
+) {
+    val isPass = record.status == AcceptWriteStatus.PASS
+    val statusColor = if (isPass) DelivioGreenDark else DelivioRed
+    val bgColor = if (isPass) DelivioGreenDark.copy(alpha = 0.08f) else DelivioRed.copy(alpha = 0.12f)
+    val borderColor = if (isPass) DelivioGreenDark.copy(alpha = 0.30f) else DelivioRed.copy(alpha = 0.55f)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("accept_write_row_$index")
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = record.path,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isPass) "PASS" else "DENIED",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = statusColor
+                )
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = "op=${record.operation} • fields: ${record.fields.joinToString(", ").ifBlank { "(none)" }}",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (record.errorMessage.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Error: ${record.errorMessage}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = DelivioRed
+                )
+            }
         }
     }
 }

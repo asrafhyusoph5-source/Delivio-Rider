@@ -244,6 +244,23 @@ class RiderRepository(
     private val _questClaims = MutableStateFlow<Map<String, QuestClaim>>(emptyMap())
     val questClaims: StateFlow<Map<String, QuestClaim>> = _questClaims.asStateFlow()
 
+    private data class DisplayedOfferMeta(
+        val offeredAt: Timestamp,
+        val expiresAt: Timestamp,
+        val timerSeconds: Int
+    )
+    private val displayedOfferMetaCache = java.util.concurrent.ConcurrentHashMap<String, DisplayedOfferMeta>()
+
+    private val _lastAcceptWrites = MutableStateFlow<List<AcceptWriteRecord>>(emptyList())
+    val lastAcceptWrites: StateFlow<List<AcceptWriteRecord>> = _lastAcceptWrites.asStateFlow()
+
+    private fun logAcceptWriteBefore(path: String, operation: String, fields: Collection<String>) {
+        android.util.Log.d(
+            "ACCEPT",
+            "WRITE BEFORE: op=$operation path=$path fields=[${fields.sorted().joinToString(", ")}]"
+        )
+    }
+
     private val knownLateTips = mutableMapOf<String, Double>()
     private var deliveredListenerInitialized = false
 
@@ -2039,6 +2056,121 @@ class RiderRepository(
                 ord.id to quote
             }.toMap()
 
+            // Pre-read diagnostic docs OUTSIDE the order transaction so the accept tx reads ONLY orders/{id}
+            val riderSnap: DocumentSnapshot? = try {
+                Tasks.await(db.collection("riders").document(authUid).get())
+            } catch (e: Exception) {
+                android.util.Log.w("ACCEPT", "Pre-read riders/$authUid failed (non-fatal): ${e.message}")
+                null
+            }
+            val userSnap: DocumentSnapshot? = try {
+                Tasks.await(db.collection("users").document(authUid).get())
+            } catch (e: Exception) {
+                android.util.Log.w("ACCEPT", "Pre-read users/$authUid failed (non-fatal): ${e.message}")
+                null
+            }
+            val riderFallbackCityId = OrderDocumentParser.safeStringOrNull(riderSnap?.get("cityId"))
+                ?.trim()?.ifBlank { null }
+            val preReadCityIds = (bundle.orders.mapNotNull { it.cityId.trim().ifBlank { null } } +
+                listOfNotNull(riderFallbackCityId)).distinct()
+            val citySnaps = mutableMapOf<String, DocumentSnapshot>()
+            preReadCityIds.forEach { cid ->
+                try {
+                    citySnaps[cid] = Tasks.await(db.collection("cities").document(cid).get())
+                } catch (e: Exception) {
+                    android.util.Log.w("ACCEPT", "Pre-read cities/$cid failed (non-fatal): ${e.message}")
+                }
+            }
+
+            val riderDocExists = riderSnap?.exists() == true
+            val hasRiderStatusKey = riderDocExists && riderSnap!!.contains("status")
+            val rawRiderStatusObj = if (riderDocExists) riderSnap!!.get("status") else null
+            val riderStatusValidForRules = if (riderSnap != null) {
+                riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
+            } else {
+                currentRider.status.trim().equals("active", ignoreCase = true)
+            }
+            val riderStatusRawDesc = when {
+                riderSnap == null -> "cached('${currentRider.status}')"
+                !riderDocExists -> "(missing doc)"
+                else -> AcceptOrderRules.describeRawFirestoreValue(rawRiderStatusObj, hasRiderStatusKey)
+            }
+            val liveRiderStatus = when {
+                riderSnap == null -> currentRider.status.trim()
+                !riderDocExists -> ""
+                !hasRiderStatusKey -> "active"
+                rawRiderStatusObj is String -> rawRiderStatusObj.trim()
+                else -> rawRiderStatusObj?.toString()?.trim().orEmpty()
+            }
+
+            val hasAllowedKey = riderDocExists && riderSnap!!.contains("allowedServices")
+            val rawAllowedObj = if (riderDocExists) riderSnap!!.get("allowedServices") else null
+            val riderAllowedServicesValidForRules = if (riderSnap != null) {
+                riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
+            } else true
+            val riderAllowedServicesRawDesc = when {
+                riderSnap == null -> "cached(${currentRider.effectiveAllowedServices.joinToString(",")})"
+                !riderDocExists -> "(missing doc)"
+                else -> AcceptOrderRules.describeRawFirestoreValue(rawAllowedObj, hasAllowedKey)
+            }
+            val riderAllowedServicesEmptyMeansAll = if (riderSnap != null) {
+                riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
+            } else {
+                currentRider.allowedServices.isEmpty()
+            }
+            val liveAllowedServices: List<String> = when {
+                riderSnap == null -> currentRider.effectiveAllowedServices
+                !riderDocExists -> emptyList()
+                !hasAllowedKey -> emptyList()
+                rawAllowedObj is List<*> -> rawAllowedObj.map { it?.toString().orEmpty() }
+                else -> OrderStepConstants.parseRiderServiceAccess(riderSnap.data).allowedServices
+            }
+            val observedAllowedServicesDesc = if (rawAllowedObj is List<*>) {
+                "List[${rawAllowedObj.joinToString(", ") { AcceptOrderRules.describeRawFirestoreValue(it) }}]"
+            } else {
+                riderAllowedServicesRawDesc
+            }
+
+            val liveTopLevelVehicleType = if (riderSnap != null) {
+                OrderDocumentParser.safeStringOrNull(riderSnap.get("vehicleType"))?.trim().orEmpty()
+            } else {
+                currentRider.vehicle.type.trim()
+            }
+            val liveFallbackVehicleType = if (riderSnap != null) {
+                ((riderSnap.get("vehicle") as? Map<*, *>)?.get("type")?.toString())?.trim().orEmpty()
+            } else {
+                currentRider.vehicle.type.trim()
+            }
+
+            val userDocExists = userSnap?.exists() == true
+            val hasUserRoleKey = userDocExists && userSnap!!.contains("role")
+            val rawUserRoleObj = if (userDocExists) userSnap!!.get("role") else null
+            val userRoleValidForRules = if (userSnap != null) {
+                userDocExists && hasUserRoleKey && rawUserRoleObj is String
+            } else true
+            val userRoleRawDesc = when {
+                userSnap == null -> "(pre-read unavailable)"
+                !userDocExists -> "(missing doc)"
+                else -> AcceptOrderRules.describeRawFirestoreValue(rawUserRoleObj, hasUserRoleKey)
+            }
+            val liveUserRole = if (userSnap != null) (rawUserRoleObj as? String) else "rider"
+
+            val hasWalletKey = userDocExists && userSnap!!.contains("walletBalance")
+            val rawWalletObj = if (userDocExists) userSnap!!.get("walletBalance") else null
+            val walletBalanceValidNumberForRules = if (userSnap != null) {
+                !userDocExists || !hasWalletKey || rawWalletObj is Number
+            } else true
+            val walletBalanceRawDesc = when {
+                userSnap == null -> "(cached ${effectiveWalletBalance()})"
+                !userDocExists -> "(missing doc)"
+                else -> AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
+            }
+            val liveUserWalletBalance = when {
+                userSnap == null -> effectiveWalletBalance()
+                userDocExists -> OrderDocumentParser.safeDouble(rawWalletObj)
+                else -> null
+            }
+
             var writeMap: Map<String, Any?> = emptyMap()
             var lastObservedOrderId: String = firstOrder?.id ?: bundle.id
             var lastObservedRawStatus: String = initialRawStatus
@@ -2049,446 +2181,455 @@ class RiderRepository(
             var lastObservedExactStatus: String? = firstOrder?.status
             var lastObservedRawCityId: String? = firstOrder?.cityId
             var lastObservedHistoryAtType: String = StatusHistoryHelper.describeAtType(Timestamp.now())
-            var lastObservedUserRole: String? = null
-            var lastObservedWalletBalance: String? = null
+            val lastObservedUserRole: String = userRoleRawDesc
+            val lastObservedWalletBalance: String = walletBalanceRawDesc
             var lastObservedExcludeRiderIds: String? = null
             var lastObservedOnHold: String? = null
-            var lastObservedRiderAllowedServices: String? = null
+            val lastObservedRiderAllowedServices: String = observedAllowedServicesDesc
             var lastObservedCityServices: String? = null
             var lastObservedOrderRiderId: String? = null
             var lastObservedExistingHistory: String? = null
             var lastFailureDecision: AcceptOrderDecision? = null
             var lastObservedChecks: List<AcceptOrderCheckItem> = emptyList()
 
-            db.runTransaction { tx ->
-                // 1. Read rider profile, user doc, and all order docs BEFORE any writes
-                val riderSnap = tx.get(db.collection("riders").document(authUid))
-                val userSnap = tx.get(db.collection("users").document(authUid))
-                val orderSnapshots = bundle.orders.mapIndexed { idx, order ->
-                    val ref = db.collection("orders").document(order.id)
-                    Triple(idx, ref, tx.get(ref))
-                }
-                val citySnaps = mutableMapOf<String, DocumentSnapshot>()
-                orderSnapshots.forEach { (idx, _, snapshot) ->
-                    val cid = (if (snapshot.exists()) OrderDocumentParser.safeStringOrNull(snapshot.get("cityId")) else null)
-                        ?.ifBlank { null }
-                        ?: bundle.orders[idx].cityId.ifBlank { null }
-                        ?: OrderDocumentParser.safeStringOrNull(riderSnap.get("cityId"))?.trim()?.ifBlank { null }
-                    if (!cid.isNullOrBlank() && !citySnaps.containsKey(cid)) {
-                        citySnaps[cid] = tx.get(db.collection("cities").document(cid))
-                    }
-                }
+            val writesInAccept = Collections.synchronizedList(mutableListOf<AcceptWriteRecord>())
+            _lastAcceptWrites.value = emptyList()
+            val acceptedOrderOutputs = mutableListOf<Pair<Int, Order>>()
+            var failureException: Exception? = null
 
-                val riderDocExists = riderSnap.exists()
-                val hasRiderStatusKey = riderDocExists && riderSnap.contains("status")
-                val rawRiderStatusObj = if (riderDocExists) riderSnap.get("status") else null
-                val riderStatusValidForRules = riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
-                val riderStatusRawDesc = if (!riderDocExists) {
-                    "(missing doc)"
-                } else {
-                    AcceptOrderRules.describeRawFirestoreValue(rawRiderStatusObj, hasRiderStatusKey)
-                }
-                val liveRiderStatus = when {
-                    !riderDocExists -> ""
-                    !hasRiderStatusKey -> "active"
-                    rawRiderStatusObj is String -> rawRiderStatusObj.trim()
-                    else -> rawRiderStatusObj?.toString()?.trim().orEmpty()
-                }
+            // ONE WRITE PER DOCUMENT, ORDER FIRST:
+            // Each order transaction reads ONLY orders/{id} and writes ONLY orders/{id}.
+            for ((idx, order) in bundle.orders.withIndex()) {
+                val orderRef = db.collection("orders").document(order.id)
+                val orderPath = "orders/${order.id}"
+                lastObservedOrderId = order.id
 
-                val hasAllowedKey = riderDocExists && riderSnap.contains("allowedServices")
-                val rawAllowedObj = if (riderDocExists) riderSnap.get("allowedServices") else null
-                val riderAllowedServicesValidForRules = riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
-                val riderAllowedServicesRawDesc = if (!riderDocExists) {
-                    "(missing doc)"
-                } else {
-                    AcceptOrderRules.describeRawFirestoreValue(rawAllowedObj, hasAllowedKey)
-                }
-                val riderAllowedServicesEmptyMeansAll = riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
-                val liveAllowedServices: List<String> = when {
-                    !riderDocExists -> emptyList()
-                    !hasAllowedKey -> emptyList()
-                    rawAllowedObj is List<*> -> rawAllowedObj.map { it?.toString().orEmpty() }
-                    else -> OrderStepConstants.parseRiderServiceAccess(riderSnap.data).allowedServices
-                }
-                lastObservedRiderAllowedServices = if (rawAllowedObj is List<*>) {
-                    "List[${rawAllowedObj.joinToString(", ") { AcceptOrderRules.describeRawFirestoreValue(it) }}]"
-                } else {
-                    riderAllowedServicesRawDesc
-                }
+                var orderWriteAttempted = false
+                var orderWriteFields: List<String> = emptyList()
+                var alreadyAssignedByTx = false
+                var acceptedOrderForUi = order
 
-                val liveTopLevelVehicleType = OrderDocumentParser.safeStringOrNull(riderSnap.get("vehicleType"))?.trim().orEmpty()
-                val liveFallbackVehicleType = ((riderSnap.get("vehicle") as? Map<*, *>)?.get("type")?.toString())
-                    ?.trim()
-                    .orEmpty()
+                try {
+                    Tasks.await(
+                        db.runTransaction { tx ->
+                            // Strict 1-doc transaction: read ONLY orders/{id}
+                            val snapshot = tx.get(orderRef)
 
-                val userDocExists = userSnap.exists()
-                val hasUserRoleKey = userDocExists && userSnap.contains("role")
-                val rawUserRoleObj = if (userDocExists) userSnap.get("role") else null
-                val userRoleValidForRules = userDocExists && hasUserRoleKey && rawUserRoleObj is String
-                val userRoleRawDesc = if (!userDocExists) {
-                    "(missing doc)"
-                } else {
-                    AcceptOrderRules.describeRawFirestoreValue(rawUserRoleObj, hasUserRoleKey)
-                }
-                val liveUserRole = rawUserRoleObj as? String
-                lastObservedUserRole = userRoleRawDesc
+                            val exists = snapshot.exists()
+                            val rawStatusObj = if (exists) snapshot.get("status") else null
+                            val rawStatusFormatted = if (exists) {
+                                AcceptOrderRules.formatRawStatus(rawStatusObj)
+                            } else {
+                                "(missing)"
+                            }
+                            lastObservedRawStatus = rawStatusFormatted
 
-                val hasWalletKey = userDocExists && userSnap.contains("walletBalance")
-                val rawWalletObj = if (userDocExists) userSnap.get("walletBalance") else null
-                val walletBalanceValidNumberForRules = !userDocExists || !hasWalletKey || rawWalletObj is Number
-                val walletBalanceRawDesc = if (!userDocExists) {
-                    "(missing doc)"
-                } else {
-                    AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
-                }
-                val liveUserWalletBalance = if (userDocExists) {
-                    OrderDocumentParser.safeDouble(rawWalletObj)
-                } else {
-                    null
-                }
-                lastObservedWalletBalance = walletBalanceRawDesc
+                            val exactStatusRaw: String? = if (exists) {
+                                snapshot.get("status")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.status
+                            }
+                            val exactServiceRaw: String? = if (exists) {
+                                snapshot.get("serviceType")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.serviceType
+                            }
+                            val exactVehicleRaw: String? = if (exists) {
+                                snapshot.get("vehicleType")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.vehicleType
+                            }
+                            val exactFulfillmentRaw: String? = if (exists) {
+                                snapshot.get("fulfillment")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.fulfillment
+                            }
+                            val exactPaymentRaw: String? = if (exists) {
+                                snapshot.get("paymentMethod")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.paymentMethod
+                            }
+                            val exactCityRaw: String? = if (exists) {
+                                snapshot.get("cityId")?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.cityId
+                            }
 
-                // 2. Evaluate all orders in bundle
-                val docsToWrite = mutableListOf<Triple<Int, DocumentReference, DocumentSnapshot>>()
-                orderSnapshots.forEach { (idx, ref, snapshot) ->
-                    val order = bundle.orders[idx]
-                    lastObservedOrderId = order.id
+                            lastObservedRawServiceType = exactServiceRaw
+                            lastObservedRawVehicleType = exactVehicleRaw
+                            lastObservedRawFulfillment = exactFulfillmentRaw
+                            lastObservedRawPaymentMethod = exactPaymentRaw
+                            lastObservedExactStatus = exactStatusRaw
+                            lastObservedRawCityId = exactCityRaw
 
-                    val exists = snapshot.exists()
-                    val rawStatusObj = if (exists) snapshot.get("status") else null
-                    val rawStatusFormatted = if (exists) {
-                        AcceptOrderRules.formatRawStatus(rawStatusObj)
-                    } else {
-                        "(missing)"
-                    }
-                    lastObservedRawStatus = rawStatusFormatted
+                            val rawRiderId = if (exists) snapshot.get("riderId") else null
+                            val hasRiderIdKey = exists && snapshot.contains("riderId")
+                            val riderIdIsNull = if (exists) (!hasRiderIdKey || rawRiderId == null) else null
+                            val orderRiderIdValidType = !hasRiderIdKey || rawRiderId == null || rawRiderId is String
+                            val orderRiderIdRawDesc = if (exists) {
+                                AcceptOrderRules.describeRawFirestoreValue(rawRiderId, hasRiderIdKey)
+                            } else {
+                                "(missing doc)"
+                            }
+                            lastObservedOrderRiderId = orderRiderIdRawDesc
+                            val rawRiderIdStr = when (rawRiderId) {
+                                null -> ""
+                                is String -> rawRiderId
+                                else -> rawRiderId.toString()
+                            }
+                            val rawReqMap = if (exists) OrderDocumentParser.safeMap(snapshot.get("riderRequest")) else null
+                            val rawReqStatus = rawReqMap?.get("status") ?: if (exists) snapshot.get("riderRequestStatus") else null
 
-                    val exactStatusRaw: String? = if (exists) {
-                        snapshot.get("status")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.status
-                    }
-                    val exactServiceRaw: String? = if (exists) {
-                        snapshot.get("serviceType")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.serviceType
-                    }
-                    val exactVehicleRaw: String? = if (exists) {
-                        snapshot.get("vehicleType")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.vehicleType
-                    }
-                    val exactFulfillmentRaw: String? = if (exists) {
-                        snapshot.get("fulfillment")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.fulfillment
-                    }
-                    val exactPaymentRaw: String? = if (exists) {
-                        snapshot.get("paymentMethod")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.paymentMethod
-                    }
-                    val exactCityRaw: String? = if (exists) {
-                        snapshot.get("cityId")?.let { it as? String ?: it.toString() }
-                    } else {
-                        order.cityId
-                    }
+                            val hasExcludeKey = exists && snapshot.contains("excludeRiderIds")
+                            val rawExcludeObj = if (exists) snapshot.get("excludeRiderIds") else null
+                            val excludeRiderIdsValidForRules = !hasExcludeKey || rawExcludeObj is List<*>
+                            val excludeRiderIdsRawDesc = if (exists) {
+                                AcceptOrderRules.describeRawFirestoreValue(rawExcludeObj, hasExcludeKey)
+                            } else {
+                                "(missing doc)"
+                            }
+                            lastObservedExcludeRiderIds = excludeRiderIdsRawDesc
+                            val excludes = if (exists) {
+                                (rawExcludeObj as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                            } else {
+                                emptyList()
+                            }
 
-                    lastObservedRawServiceType = exactServiceRaw
-                    lastObservedRawVehicleType = exactVehicleRaw
-                    lastObservedRawFulfillment = exactFulfillmentRaw
-                    lastObservedRawPaymentMethod = exactPaymentRaw
-                    lastObservedExactStatus = exactStatusRaw
-                    lastObservedRawCityId = exactCityRaw
+                            val hasOnHoldKey = exists && snapshot.contains("onHold")
+                            val rawOnHoldObj = if (exists) snapshot.get("onHold") else null
+                            val onHoldValidForRules = !hasOnHoldKey || rawOnHoldObj is Boolean
+                            val onHoldRawDesc = if (exists) {
+                                AcceptOrderRules.describeRawFirestoreValue(rawOnHoldObj, hasOnHoldKey)
+                            } else {
+                                "(missing doc)"
+                            }
+                            lastObservedOnHold = onHoldRawDesc
+                            val isOnHold = if (exists) (rawOnHoldObj == true) else false
 
-                    val rawRiderId = if (exists) snapshot.get("riderId") else null
-                    val hasRiderIdKey = exists && snapshot.contains("riderId")
-                    val riderIdIsNull = if (exists) (!hasRiderIdKey || rawRiderId == null) else null
-                    val orderRiderIdValidType = !hasRiderIdKey || rawRiderId == null || rawRiderId is String
-                    val orderRiderIdRawDesc = if (exists) {
-                        AcceptOrderRules.describeRawFirestoreValue(rawRiderId, hasRiderIdKey)
-                    } else {
-                        "(missing doc)"
-                    }
-                    lastObservedOrderRiderId = orderRiderIdRawDesc
-                    val rawRiderIdStr = when (rawRiderId) {
-                        null -> ""
-                        is String -> rawRiderId
-                        else -> rawRiderId.toString()
-                    }
-                    val rawReqMap = if (exists) OrderDocumentParser.safeMap(snapshot.get("riderRequest")) else null
-                    val rawReqStatus = rawReqMap?.get("status") ?: if (exists) snapshot.get("riderRequestStatus") else null
+                            val hasHistoryKey = exists && snapshot.contains("statusHistory")
+                            val rawHistoryObj = if (exists) snapshot.get("statusHistory") else null
+                            lastObservedExistingHistory = if (exists) {
+                                AcceptOrderRules.describeRawFirestoreValue(rawHistoryObj, hasHistoryKey)
+                            } else {
+                                "(missing doc)"
+                            }
 
-                    val hasExcludeKey = exists && snapshot.contains("excludeRiderIds")
-                    val rawExcludeObj = if (exists) snapshot.get("excludeRiderIds") else null
-                    val excludeRiderIdsValidForRules = !hasExcludeKey || rawExcludeObj is List<*>
-                    val excludeRiderIdsRawDesc = if (exists) {
-                        AcceptOrderRules.describeRawFirestoreValue(rawExcludeObj, hasExcludeKey)
-                    } else {
-                        "(missing doc)"
-                    }
-                    lastObservedExcludeRiderIds = excludeRiderIdsRawDesc
-                    val excludes = if (exists) {
-                        (rawExcludeObj as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
-                    } else {
-                        emptyList()
-                    }
+                            val eval = AcceptOrderRules.evaluateDocument(
+                                exists = exists,
+                                riderIdRaw = rawRiderId,
+                                statusRaw = rawStatusObj,
+                                riderRequestStatusRaw = rawReqStatus,
+                                serviceTypeRaw = exactServiceRaw,
+                                excludeRiderIds = excludes,
+                                myUid = authUid,
+                                onHold = isOnHold
+                            )
 
-                    val hasOnHoldKey = exists && snapshot.contains("onHold")
-                    val rawOnHoldObj = if (exists) snapshot.get("onHold") else null
-                    val onHoldValidForRules = !hasOnHoldKey || rawOnHoldObj is Boolean
-                    val onHoldRawDesc = if (exists) {
-                        AcceptOrderRules.describeRawFirestoreValue(rawOnHoldObj, hasOnHoldKey)
-                    } else {
-                        "(missing doc)"
-                    }
-                    lastObservedOnHold = onHoldRawDesc
-                    val isOnHold = if (exists) (rawOnHoldObj == true) else false
+                            if (eval.decision == AcceptOrderDecision.ALREADY_OURS) {
+                                android.util.Log.d("STATUS", "Order ${order.id} already assigned to current rider ($authUid); opening trip")
+                                alreadyAssignedByTx = true
+                                return@runTransaction null
+                            }
 
-                    val hasHistoryKey = exists && snapshot.contains("statusHistory")
-                    val rawHistoryObj = if (exists) snapshot.get("statusHistory") else null
-                    lastObservedExistingHistory = if (exists) {
-                        AcceptOrderRules.describeRawFirestoreValue(rawHistoryObj, hasHistoryKey)
-                    } else {
-                        "(missing doc)"
-                    }
+                            val orderSvcExact = exactServiceRaw ?: ""
+                            val cityIdForLookup = (exactCityRaw?.trim()?.ifBlank { null }) ?: riderFallbackCityId.orEmpty()
+                            val citySnap = cityIdForLookup.takeIf { it.isNotBlank() }?.let { citySnaps[it] }
+                            val cityExists = citySnap?.exists() == true
+                            val hasCityServicesKey = cityExists && citySnap!!.contains("services")
+                            val rawCityServicesObj = if (cityExists) citySnap!!.get("services") else null
+                            val cityServicesValidForRules = !cityExists || !hasCityServicesKey || rawCityServicesObj is Map<*, *>
+                            val cityServicesRawDesc = when {
+                                cityIdForLookup.isBlank() -> "(no cityId)"
+                                !cityExists -> "(city doc absent or not pre-fetched)"
+                                !hasCityServicesKey -> "services=(absent -> defaults true)"
+                                rawCityServicesObj !is Map<*, *> -> AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj, true)
+                                else -> "services[$orderSvcExact]=${AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj[orderSvcExact], rawCityServicesObj.containsKey(orderSvcExact))}"
+                            }
+                            lastObservedCityServices = cityServicesRawDesc
+                            val cityServicesMap = rawCityServicesObj as? Map<*, *>
+                            val cityServiceOnVal = if (cityServicesMap == null) {
+                                isCityServiceOn(orderSvcExact, cityIdForLookup)
+                            } else {
+                                cityServicesMap[orderSvcExact] != false
+                            }
+                            val isCashOrder = (exactPaymentRaw ?: "").trim().lowercase(Locale.US) in setOf("cod", "cash")
 
-                    val eval = AcceptOrderRules.evaluateDocument(
-                        exists = exists,
-                        riderIdRaw = rawRiderId,
-                        statusRaw = rawStatusObj,
-                        riderRequestStatusRaw = rawReqStatus,
-                        serviceTypeRaw = exactServiceRaw,
-                        excludeRiderIds = excludes,
-                        myUid = authUid,
-                        onHold = isOnHold
-                    )
+                            val (_, plannedHistoryStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                                serviceType = orderSvcExact,
+                                existingDbStatus = exactStatusRaw.orEmpty()
+                            )
+                            val plannedHistoryEntry = StatusHistoryHelper.buildEntry(
+                                status = plannedHistoryStatus,
+                                at = Timestamp.now()
+                            )
+                            lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"])
 
-                    if (eval.decision == AcceptOrderDecision.ALREADY_OURS) {
-                        android.util.Log.d("STATUS", "Order ${order.id} already assigned to current rider ($authUid); opening trip")
-                        return@forEach
-                    }
+                            val checks = AcceptOrderRules.evaluateAcceptChecks(
+                                myUid = authUid,
+                                riderStatus = liveRiderStatus,
+                                riderAllowedServices = liveAllowedServices,
+                                riderTopLevelVehicleType = liveTopLevelVehicleType,
+                                riderFallbackVehicleType = liveFallbackVehicleType,
+                                orderServiceType = orderSvcExact,
+                                orderVehicleType = exactVehicleRaw ?: "",
+                                orderCityId = exactCityRaw ?: "",
+                                isCityServiceOn = cityServiceOnVal,
+                                excludeRiderIds = excludes,
+                                onHold = isOnHold,
+                                isCashOrder = isCashOrder,
+                                userWalletBalance = liveUserWalletBalance,
+                                orderRiderId = rawRiderIdStr,
+                                orderFulfillment = exactFulfillmentRaw,
+                                orderPaymentMethod = exactPaymentRaw,
+                                orderStatus = exactStatusRaw,
+                                statusHistoryAtValue = plannedHistoryEntry["at"],
+                                orderRiderIdIsNull = riderIdIsNull,
+                                userRole = liveUserRole,
+                                userDocExists = if (userSnap != null) userDocExists else true,
+                                userRoleValidForRules = userRoleValidForRules,
+                                userRoleRawDesc = userRoleRawDesc,
+                                riderDocExists = if (riderSnap != null) riderDocExists else true,
+                                riderStatusValidForRules = riderStatusValidForRules,
+                                riderStatusRawDesc = riderStatusRawDesc,
+                                riderAllowedServicesValidForRules = riderAllowedServicesValidForRules,
+                                riderAllowedServicesRawDesc = lastObservedRiderAllowedServices,
+                                riderAllowedServicesEmptyMeansAll = riderAllowedServicesEmptyMeansAll,
+                                cityServicesValidForRules = cityServicesValidForRules,
+                                cityServicesRawDesc = cityServicesRawDesc,
+                                excludeRiderIdsValidForRules = excludeRiderIdsValidForRules,
+                                excludeRiderIdsRawDesc = excludeRiderIdsRawDesc,
+                                onHoldValidForRules = onHoldValidForRules,
+                                onHoldRawDesc = onHoldRawDesc,
+                                walletBalanceValidNumberForRules = walletBalanceValidNumberForRules,
+                                walletBalanceRawDesc = walletBalanceRawDesc,
+                                orderRiderIdValidTypeForRules = orderRiderIdValidType,
+                                orderRiderIdRawDesc = orderRiderIdRawDesc
+                            )
+                            lastObservedChecks = checks
 
-                    val orderSvcExact = exactServiceRaw ?: ""
-                    val cityIdForLookup = exactCityRaw?.trim().orEmpty()
-                    val citySnap = cityIdForLookup.takeIf { it.isNotBlank() }?.let { citySnaps[it] }
-                    val cityExists = citySnap?.exists() == true
-                    val hasCityServicesKey = cityExists && citySnap!!.contains("services")
-                    val rawCityServicesObj = if (cityExists) citySnap!!.get("services") else null
-                    val cityServicesValidForRules = !cityExists || !hasCityServicesKey || rawCityServicesObj is Map<*, *>
-                    val cityServicesRawDesc = when {
-                        cityIdForLookup.isBlank() -> "(no cityId)"
-                        !cityExists -> "(city doc absent)"
-                        !hasCityServicesKey -> "services=(absent -> defaults true)"
-                        rawCityServicesObj !is Map<*, *> -> AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj, true)
-                        else -> "services[$orderSvcExact]=${AcceptOrderRules.describeRawFirestoreValue(rawCityServicesObj[orderSvcExact], rawCityServicesObj.containsKey(orderSvcExact))}"
-                    }
-                    lastObservedCityServices = cityServicesRawDesc
-                    val cityServicesMap = rawCityServicesObj as? Map<*, *>
-                    val cityServiceOnVal = if (cityServicesMap == null) {
-                        true
-                    } else {
-                        val rawVal = cityServicesMap[orderSvcExact]
-                        rawVal != false
-                    }
-                    val isCashOrder = (exactPaymentRaw ?: "").trim().lowercase(Locale.US) in setOf("cod", "cash")
+                            if (checks.any { !it.passed }) {
+                                lastFailureDecision = if (rawRiderIdStr.isNotEmpty() && rawRiderIdStr != authUid) {
+                                    AcceptOrderDecision.TAKEN_BY_OTHER
+                                } else {
+                                    AcceptOrderDecision.UNAVAILABLE
+                                }
+                                throw FirebaseFirestoreException(
+                                    AcceptOrderRules.buildShortFailureMessage(checks, eval.reason),
+                                    FirebaseFirestoreException.Code.ABORTED
+                                )
+                            }
 
-                    val (_, plannedHistoryStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
-                        serviceType = orderSvcExact,
-                        existingDbStatus = exactStatusRaw.orEmpty()
-                    )
-                    val plannedHistoryEntry = StatusHistoryHelper.buildEntry(
-                        status = plannedHistoryStatus,
-                        at = Timestamp.now()
-                    )
-                    lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"])
+                            when (eval.decision) {
+                                AcceptOrderDecision.ALREADY_OURS -> {
+                                    alreadyAssignedByTx = true
+                                    return@runTransaction null
+                                }
+                                AcceptOrderDecision.ALLOW_ACCEPT -> Unit
+                                AcceptOrderDecision.TAKEN_BY_OTHER -> {
+                                    lastFailureDecision = AcceptOrderDecision.TAKEN_BY_OTHER
+                                    throw FirebaseFirestoreException(
+                                        eval.reason,
+                                        FirebaseFirestoreException.Code.ABORTED
+                                    )
+                                }
+                                AcceptOrderDecision.UNAVAILABLE -> {
+                                    lastFailureDecision = AcceptOrderDecision.UNAVAILABLE
+                                    android.util.Log.w(
+                                        "STATUS",
+                                        "Accept unavailable for order=${order.id}: exists=$exists, status='$rawStatusFormatted', service='$exactServiceRaw'"
+                                    )
+                                    throw FirebaseFirestoreException(
+                                        eval.reason,
+                                        FirebaseFirestoreException.Code.ABORTED
+                                    )
+                                }
+                            }
 
-                    val checks = AcceptOrderRules.evaluateAcceptChecks(
-                        myUid = authUid,
-                        riderStatus = liveRiderStatus,
-                        riderAllowedServices = liveAllowedServices,
-                        riderTopLevelVehicleType = liveTopLevelVehicleType,
-                        riderFallbackVehicleType = liveFallbackVehicleType,
-                        orderServiceType = orderSvcExact,
-                        orderVehicleType = exactVehicleRaw ?: "",
-                        orderCityId = exactCityRaw ?: "",
-                        isCityServiceOn = cityServiceOnVal,
-                        excludeRiderIds = excludes,
-                        onHold = isOnHold,
-                        isCashOrder = isCashOrder,
-                        userWalletBalance = liveUserWalletBalance,
-                        orderRiderId = rawRiderIdStr,
-                        orderFulfillment = exactFulfillmentRaw,
-                        orderPaymentMethod = exactPaymentRaw,
-                        orderStatus = exactStatusRaw,
-                        statusHistoryAtValue = plannedHistoryEntry["at"],
-                        orderRiderIdIsNull = riderIdIsNull,
-                        userRole = liveUserRole,
-                        userDocExists = userDocExists,
-                        userRoleValidForRules = userRoleValidForRules,
-                        userRoleRawDesc = userRoleRawDesc,
-                        riderDocExists = riderDocExists,
-                        riderStatusValidForRules = riderStatusValidForRules,
-                        riderStatusRawDesc = riderStatusRawDesc,
-                        riderAllowedServicesValidForRules = riderAllowedServicesValidForRules,
-                        riderAllowedServicesRawDesc = lastObservedRiderAllowedServices,
-                        riderAllowedServicesEmptyMeansAll = riderAllowedServicesEmptyMeansAll,
-                        cityServicesValidForRules = cityServicesValidForRules,
-                        cityServicesRawDesc = cityServicesRawDesc,
-                        excludeRiderIdsValidForRules = excludeRiderIdsValidForRules,
-                        excludeRiderIdsRawDesc = excludeRiderIdsRawDesc,
-                        onHoldValidForRules = onHoldValidForRules,
-                        onHoldRawDesc = onHoldRawDesc,
-                        walletBalanceValidNumberForRules = walletBalanceValidNumberForRules,
-                        walletBalanceRawDesc = walletBalanceRawDesc,
-                        orderRiderIdValidTypeForRules = orderRiderIdValidType,
-                        orderRiderIdRawDesc = orderRiderIdRawDesc
-                    )
-                    lastObservedChecks = checks
+                            val rank = startingIndex + idx
+                            val computedQuote = computedQuotesByOrderId[order.id]
+                            val feeEstimate = computedQuote?.net ?: bundle.breakdowns.getOrNull(idx)?.totalPay ?: 0.0
 
-                    if (checks.any { !it.passed }) {
-                        lastFailureDecision = if (rawRiderIdStr.isNotEmpty() && rawRiderIdStr != authUid) {
-                            AcceptOrderDecision.TAKEN_BY_OTHER
-                        } else {
-                            AcceptOrderDecision.UNAVAILABLE
+                            val existingDbStatus = (snapshot.get("status") as? String)
+                                ?: OrderDocumentParser.safeStringOrNull(snapshot.get("status"))
+                                ?: OrderStepConstants.STATUS_PLACED_ORDER
+                            val exactSnapshotService = (snapshot.get("serviceType") as? String)
+                                ?: OrderDocumentParser.safeStringOrNull(snapshot.get("serviceType"))
+                                ?: order.serviceType
+                            val serviceType = OrderStepConstants.normalizeOrderServiceKey(exactSnapshotService)
+                                .ifBlank { OrderStepConstants.SERVICE_FOOD }
+
+                            val stepForOrder = when (serviceType) {
+                                OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STEP_TO_PICKUP
+                                OrderStepConstants.SERVICE_PARCEL -> OrderStepConstants.STEP_TO_SENDER
+                                OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STEP_TO_VENDOR
+                                else -> OrderStepConstants.STEP_TO_MERCHANT
+                            }
+
+                            val (_, newStatusForHistory) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                                serviceType = serviceType,
+                                existingDbStatus = existingDbStatus
+                            )
+                            val nowTs = Timestamp.now()
+                            val historyEntry = StatusHistoryHelper.buildEntry(
+                                status = newStatusForHistory,
+                                at = nowTs
+                            )
+                            lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(historyEntry["at"])
+
+                            val updates = AcceptOrderRules.buildAcceptUpdates(
+                                authUid = authUid,
+                                riderName = currentRider.name,
+                                riderPhone = currentRider.phone,
+                                riderPhotoUrl = currentRider.photoUrl,
+                                riderVehicle = mapOf(
+                                    "type" to currentRider.vehicle.type,
+                                    "plate" to currentRider.vehicle.plateNumber,
+                                    "model" to currentRider.vehicle.model,
+                                    "color" to currentRider.vehicle.color
+                                ),
+                                serviceType = serviceType,
+                                existingDbStatus = existingDbStatus,
+                                stepForOrder = stepForOrder,
+                                batchId = batchId,
+                                batchIndex = rank,
+                                feeEstimate = feeEstimate,
+                                riderQuoteMap = computedQuote?.toFirestoreMap(useServerTimestamp = true),
+                                statusHistoryValue = FieldValue.arrayUnion(historyEntry),
+                                updatedAtValue = FieldValue.serverTimestamp()
+                            )
+
+                            writeMap = updates
+                            orderWriteFields = updates.keys.sorted()
+                            orderWriteAttempted = true
+                            acceptedOrderForUi = order.copy(
+                                riderId = authUid,
+                                riderName = currentRider.name,
+                                riderPhone = currentRider.phone,
+                                riderPhotoUrl = currentRider.photoUrl,
+                                riderStep = stepForOrder,
+                                status = newStatusForHistory,
+                                batchId = batchId,
+                                batchIndex = rank,
+                                riderFeeEstimate = feeEstimate,
+                                riderQuote = computedQuote
+                            )
+
+                            logAcceptWriteBefore(
+                                path = orderPath,
+                                operation = "update",
+                                fields = orderWriteFields
+                            )
+                            tx.update(orderRef, updates)
+                            null
                         }
-                        throw FirebaseFirestoreException(
-                            AcceptOrderRules.buildShortFailureMessage(checks, eval.reason),
-                            FirebaseFirestoreException.Code.ABORTED
+                    )
+
+                    if (orderWriteAttempted && !alreadyAssignedByTx) {
+                        val rec = AcceptWriteRecord(
+                            path = orderPath,
+                            operation = "update",
+                            fields = orderWriteFields,
+                            status = AcceptWriteStatus.PASS
+                        )
+                        writesInAccept.add(rec)
+                        _lastAcceptWrites.value = writesInAccept.toList()
+                        android.util.Log.d(
+                            "ACCEPT",
+                            "WRITE PASS: op=update path=$orderPath fields=[${orderWriteFields.joinToString(", ")}]"
                         )
                     }
-
-                    when (eval.decision) {
-                        AcceptOrderDecision.ALREADY_OURS -> Unit
-                        AcceptOrderDecision.ALLOW_ACCEPT -> {
-                            docsToWrite.add(Triple(idx, ref, snapshot))
-                        }
-                        AcceptOrderDecision.TAKEN_BY_OTHER -> {
-                            lastFailureDecision = AcceptOrderDecision.TAKEN_BY_OTHER
-                            throw FirebaseFirestoreException(
-                                eval.reason,
-                                FirebaseFirestoreException.Code.ABORTED
-                            )
-                        }
-                        AcceptOrderDecision.UNAVAILABLE -> {
-                            lastFailureDecision = AcceptOrderDecision.UNAVAILABLE
-                            android.util.Log.w(
-                                "STATUS",
-                                "Accept unavailable for order=${order.id}: exists=$exists, status='$rawStatusFormatted', service='$exactServiceRaw'"
-                            )
-                            throw FirebaseFirestoreException(
-                                eval.reason,
-                                FirebaseFirestoreException.Code.ABORTED
-                            )
-                        }
+                    acceptedOrderOutputs.add(idx to acceptedOrderForUi)
+                } catch (e: Exception) {
+                    val rootEx = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                    if (orderWriteAttempted) {
+                        val errMsg = rootEx.message ?: rootEx.localizedMessage ?: "Permission denied"
+                        val rec = AcceptWriteRecord(
+                            path = orderPath,
+                            operation = "update",
+                            fields = orderWriteFields,
+                            status = AcceptWriteStatus.DENIED,
+                            errorMessage = errMsg
+                        )
+                        writesInAccept.add(rec)
+                        _lastAcceptWrites.value = writesInAccept.toList()
+                        android.util.Log.e(
+                            "ACCEPT",
+                            "WRITE DENIED: op=update path=$orderPath fields=[${orderWriteFields.joinToString(", ")}] error=$errMsg",
+                            rootEx
+                        )
                     }
+                    failureException = rootEx
+                    break
                 }
+            }
 
-                // 3. Perform writes across orders that still need assignment
-                docsToWrite.forEach { (idx, ref, snapshot) ->
-                    val order = bundle.orders[idx]
-                    val rank = startingIndex + idx
-                    val computedQuote = computedQuotesByOrderId[order.id]
-                    val feeEstimate = computedQuote?.net ?: bundle.breakdowns.getOrNull(idx)?.totalPay ?: 0.0
-
-                    val existingDbStatus = (snapshot.get("status") as? String)
-                        ?: OrderDocumentParser.safeStringOrNull(snapshot.get("status"))
-                        ?: OrderStepConstants.STATUS_PLACED_ORDER
-                    val exactSnapshotService = (snapshot.get("serviceType") as? String)
-                        ?: OrderDocumentParser.safeStringOrNull(snapshot.get("serviceType"))
-                        ?: order.serviceType
-                    val serviceType = OrderStepConstants.normalizeOrderServiceKey(exactSnapshotService)
-                        .ifBlank { OrderStepConstants.SERVICE_FOOD }
-
-                    val stepForOrder = when (serviceType) {
-                        OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STEP_TO_PICKUP
-                        OrderStepConstants.SERVICE_PARCEL -> OrderStepConstants.STEP_TO_SENDER
-                        OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STEP_TO_VENDOR
-                        else -> OrderStepConstants.STEP_TO_MERCHANT
-                    }
-
-                    val (_, newStatusForHistory) = AcceptOrderRules.resolveAcceptStatusUpdate(
-                        serviceType = serviceType,
-                        existingDbStatus = existingDbStatus
-                    )
-                    val nowTs = Timestamp.now()
-                    val historyEntry = StatusHistoryHelper.buildEntry(
-                        status = newStatusForHistory,
-                        at = nowTs
-                    )
-                    lastObservedHistoryAtType = StatusHistoryHelper.describeAtType(historyEntry["at"])
-
-                    val updates = AcceptOrderRules.buildAcceptUpdates(
-                        authUid = authUid,
-                        riderName = currentRider.name,
-                        riderPhone = currentRider.phone,
-                        riderPhotoUrl = currentRider.photoUrl,
-                        riderVehicle = mapOf(
-                            "type" to currentRider.vehicle.type,
-                            "plate" to currentRider.vehicle.plateNumber,
-                            "model" to currentRider.vehicle.model,
-                            "color" to currentRider.vehicle.color
-                        ),
-                        serviceType = serviceType,
-                        existingDbStatus = existingDbStatus,
-                        stepForOrder = stepForOrder,
-                        batchId = batchId,
-                        batchIndex = rank,
-                        feeEstimate = feeEstimate,
-                        riderQuoteMap = computedQuote?.toFirestoreMap(useServerTimestamp = true),
-                        statusHistoryValue = FieldValue.arrayUnion(historyEntry),
-                        updatedAtValue = FieldValue.serverTimestamp()
-                    )
-
-                    writeMap = updates
-                    tx.update(ref, updates)
-                }
-            }.addOnSuccessListener {
+            if (failureException == null) {
                 releaseAcceptLock()
                 _incomingOfferBundle.value = null
                 _incomingOffer.value = null
 
-                // Log outcome in offerLog for each order of bundle
-                bundle.orders.forEach { order ->
-                    logOfferOutcome(order.id, order.serviceType, "accepted")
-                }
-
-                // Add newly accepted orders to _activeOrders in memory
-                val newlyAccepted = bundle.orders.mapIndexed { idx, ord ->
-                    val rank = startingIndex + idx
-                    val computedQuote = computedQuotesByOrderId[ord.id]
-                    val feeEstimate = computedQuote?.net ?: bundle.breakdowns.getOrNull(idx)?.totalPay ?: 0.0
-                    val serviceType = OrderStepConstants.normalizeOrderServiceKey(ord.serviceType)
-                    val stepForOrder = when (serviceType) {
-                        OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STEP_TO_PICKUP
-                        OrderStepConstants.SERVICE_PARCEL -> OrderStepConstants.STEP_TO_SENDER
-                        OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STEP_TO_VENDOR
-                        else -> OrderStepConstants.STEP_TO_MERCHANT
+                val newlyAccepted = if (acceptedOrderOutputs.isNotEmpty()) {
+                    acceptedOrderOutputs.map { it.second }
+                } else {
+                    bundle.orders.mapIndexed { idx, ord ->
+                        val rank = startingIndex + idx
+                        val computedQuote = computedQuotesByOrderId[ord.id]
+                        val feeEstimate = computedQuote?.net ?: bundle.breakdowns.getOrNull(idx)?.totalPay ?: 0.0
+                        val serviceType = OrderStepConstants.normalizeOrderServiceKey(ord.serviceType)
+                        val stepForOrder = when (serviceType) {
+                            OrderStepConstants.SERVICE_TAXI -> OrderStepConstants.STEP_TO_PICKUP
+                            OrderStepConstants.SERVICE_PARCEL -> OrderStepConstants.STEP_TO_SENDER
+                            OrderStepConstants.SERVICE_PABILI -> OrderStepConstants.STEP_TO_VENDOR
+                            else -> OrderStepConstants.STEP_TO_MERCHANT
+                        }
+                        val (_, newStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
+                            serviceType = serviceType,
+                            existingDbStatus = ord.status
+                        )
+                        ord.copy(
+                            riderId = authUid,
+                            riderName = currentRider.name,
+                            riderPhone = currentRider.phone,
+                            riderPhotoUrl = currentRider.photoUrl,
+                            riderStep = stepForOrder,
+                            status = newStatus,
+                            batchId = batchId,
+                            batchIndex = rank,
+                            riderFeeEstimate = feeEstimate,
+                            riderQuote = computedQuote
+                        )
                     }
-                    val (_, newStatus) = AcceptOrderRules.resolveAcceptStatusUpdate(
-                        serviceType = serviceType,
-                        existingDbStatus = ord.status
-                    )
-                    ord.copy(
-                        riderId = authUid,
-                        riderName = currentRider.name,
-                        riderPhone = currentRider.phone,
-                        riderPhotoUrl = currentRider.photoUrl,
-                        riderStep = stepForOrder,
-                        status = newStatus,
-                        batchId = batchId,
-                        batchIndex = rank,
-                        riderFeeEstimate = feeEstimate,
-                        riderQuote = computedQuote
-                    )
                 }
                 _activeOrders.value = (_activeOrders.value.filter { existing -> bundle.orders.none { it.id == existing.id } } + newlyAccepted)
                 RiderLocationTracker.setActiveOrderIds(_activeOrders.value.map { it.id }.toSet())
-                onSuccess()
-            }.addOnFailureListener { exception ->
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onSuccess()
+                }
+
+                // Secondary writes happen AFTER the order write succeeds, each in its own non-blocking try/catch.
+                // Accepting the order NEVER fails if any secondary write is denied.
+                bundle.orders.forEach { acceptedOrd ->
+                    logOfferOutcome(
+                        orderId = acceptedOrd.id,
+                        serviceType = acceptedOrd.serviceType,
+                        outcome = "accepted"
+                    ) { writeRec ->
+                        writesInAccept.add(writeRec)
+                        _lastAcceptWrites.value = writesInAccept.toList()
+                    }
+                }
+            } else {
+                val exception = failureException!!
                 releaseAcceptLock()
                 _incomingOfferBundle.value = null
                 _incomingOffer.value = null
+                if (acceptedOrderOutputs.isNotEmpty()) {
+                    val partialAccepted = acceptedOrderOutputs.map { it.second }
+                    _activeOrders.value = (_activeOrders.value.filter { existing ->
+                        partialAccepted.none { it.id == existing.id }
+                    } + partialAccepted)
+                    RiderLocationTracker.setActiveOrderIds(_activeOrders.value.map { it.id }.toSet())
+                }
                 if (lastFailureDecision == AcceptOrderDecision.TAKEN_BY_OTHER ||
                     lastFailureDecision == AcceptOrderDecision.UNAVAILABLE
                 ) {
@@ -2549,9 +2690,12 @@ class RiderRepository(
                     rawRiderAllowedServices = lastObservedRiderAllowedServices,
                     rawCityServices = lastObservedCityServices,
                     rawOrderRiderId = lastObservedOrderRiderId,
-                    rawExistingStatusHistory = lastObservedExistingHistory
+                    rawExistingStatusHistory = lastObservedExistingHistory,
+                    writesInAccept = writesInAccept.toList()
                 )
-                onError(errorDetails)
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onError(errorDetails)
+                }
             }
         }
     }
@@ -3369,26 +3513,31 @@ class RiderRepository(
     }
 
     // OFFER LOGGING & OUTCOME HELPERS
+    // Keep offer display metadata in memory until an outcome (accept/decline/miss) occurs,
+    // because riders/{uid}/offerLog/{orderId} allows create once and later update ONLY of ['finalOutcome', 'finalAt'].
     fun logOfferDisplayed(bundle: OfferBundle) {
-        val uid = auth.currentUser?.uid ?: _rider.value?.uid ?: return
-        val expiresAt = com.google.firebase.Timestamp(Date(System.currentTimeMillis() + bundle.timerSeconds * 1000L))
+        val nowTs = Timestamp.now()
+        val expiresAt = Timestamp(Date(nowTs.toDate().time + bundle.timerSeconds * 1000L))
         bundle.orders.forEach { order ->
-            val docRef = db.collection("riders").document(uid).collection("offerLog").document(order.id)
-            val data = mapOf(
-                "orderId" to order.id,
-                "serviceType" to order.serviceType,
-                "timerSeconds" to bundle.timerSeconds,
-                "offeredAt" to FieldValue.serverTimestamp(),
-                "expiresAt" to expiresAt
+            displayedOfferMetaCache[order.id] = DisplayedOfferMeta(
+                offeredAt = nowTs,
+                expiresAt = expiresAt,
+                timerSeconds = bundle.timerSeconds
             )
-            docRef.set(data, SetOptions.merge())
         }
     }
 
-    fun logOfferOutcome(orderId: String, serviceType: String, outcome: String) {
+    fun logOfferOutcome(
+        orderId: String,
+        serviceType: String,
+        outcome: String,
+        onWriteComplete: ((AcceptWriteRecord) -> Unit)? = null
+    ) {
         val uid = auth.currentUser?.uid ?: _rider.value?.uid ?: return
+        val path = "riders/$uid/offerLog/$orderId"
         val docRef = db.collection("riders").document(uid).collection("offerLog").document(orderId)
-        val timerSeconds = if (
+        val cachedMeta = displayedOfferMetaCache.remove(orderId)
+        val timerSeconds = cachedMeta?.timerSeconds ?: if (
             serviceType.equals(OrderStepConstants.SERVICE_REQUEST, ignoreCase = true) ||
             serviceType.equals(OrderStepConstants.SERVICE_TAXI, ignoreCase = true)
         ) {
@@ -3396,24 +3545,102 @@ class RiderRepository(
         } else {
             com.example.data.constants.InstantDispatchEvaluator.DEFAULT_TIMER_SECONDS
         }
-        val data = mapOf(
-            "orderId" to orderId,
-            "serviceType" to serviceType,
-            "outcome" to outcome,
-            "timerSeconds" to timerSeconds,
-            "at" to FieldValue.serverTimestamp()
+        val data = OfferLogRules.buildCreatePayload(
+            orderId = orderId,
+            serviceType = serviceType,
+            outcome = outcome,
+            timerSeconds = timerSeconds,
+            atValue = FieldValue.serverTimestamp(),
+            offeredAtValue = cachedMeta?.offeredAt,
+            expiresAtValue = cachedMeta?.expiresAt
         )
-        docRef.set(data, SetOptions.merge())
+        val fieldNames = data.keys.sorted()
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                logAcceptWriteBefore(path = path, operation = "create", fields = fieldNames)
+                val existing = try {
+                    Tasks.await(docRef.get())
+                } catch (_: Exception) {
+                    null
+                }
+                if (existing?.exists() == true) {
+                    android.util.Log.d(
+                        "ACCEPT",
+                        "WRITE SKIPPED: op=create path=$path already exists (rule allows only finalOutcome/finalAt updates)"
+                    )
+                    return@launch
+                }
+                Tasks.await(docRef.set(data))
+                android.util.Log.d(
+                    "ACCEPT",
+                    "WRITE PASS: op=create path=$path fields=[${fieldNames.joinToString(", ")}]"
+                )
+                onWriteComplete?.invoke(
+                    AcceptWriteRecord(
+                        path = path,
+                        operation = "create",
+                        fields = fieldNames,
+                        status = AcceptWriteStatus.PASS
+                    )
+                )
+            } catch (e: Exception) {
+                val rootEx = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                val errMsg = rootEx.message ?: rootEx.localizedMessage ?: "Permission denied"
+                android.util.Log.e(
+                    "ACCEPT",
+                    "WRITE DENIED: op=create path=$path fields=[${fieldNames.joinToString(", ")}] error=$errMsg",
+                    rootEx
+                )
+                onWriteComplete?.invoke(
+                    AcceptWriteRecord(
+                        path = path,
+                        operation = "create",
+                        fields = fieldNames,
+                        status = AcceptWriteStatus.DENIED,
+                        errorMessage = errMsg
+                    )
+                )
+            }
+        }
     }
 
     fun setOfferFinalOutcome(orderId: String, finalOutcome: String) {
         val uid = auth.currentUser?.uid ?: _rider.value?.uid ?: return
+        val path = "riders/$uid/offerLog/$orderId"
         val docRef = db.collection("riders").document(uid).collection("offerLog").document(orderId)
-        val data = mapOf(
-            "finalOutcome" to finalOutcome,
-            "finalAt" to FieldValue.serverTimestamp()
+        val updates = OfferLogRules.buildFinalOutcomeUpdatePayload(
+            finalOutcome = finalOutcome,
+            finalAtValue = FieldValue.serverTimestamp()
         )
-        docRef.set(data, SetOptions.merge())
+        scope.launch(Dispatchers.IO) {
+            try {
+                logAcceptWriteBefore(path = path, operation = "update", fields = updates.keys.sorted())
+                Tasks.await(docRef.update(updates))
+                android.util.Log.d(
+                    "ACCEPT",
+                    "WRITE PASS: op=update path=$path fields=[${updates.keys.sorted().joinToString(", ")}]"
+                )
+            } catch (e: Exception) {
+                val fsEx = (e as? FirebaseFirestoreException) ?: (e.cause as? FirebaseFirestoreException)
+                if (fsEx?.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                    val createData = mapOf(
+                        "orderId" to orderId,
+                        "finalOutcome" to finalOutcome,
+                        "finalAt" to FieldValue.serverTimestamp()
+                    )
+                    try {
+                        logAcceptWriteBefore(path = path, operation = "create", fields = createData.keys.sorted())
+                        Tasks.await(docRef.set(createData))
+                        android.util.Log.d("ACCEPT", "WRITE PASS: op=create path=$path")
+                    } catch (createEx: Exception) {
+                        android.util.Log.e("ACCEPT", "WRITE DENIED: op=create path=$path error=${createEx.message}", createEx)
+                    }
+                } else {
+                    android.util.Log.e("ACCEPT", "WRITE DENIED: op=update path=$path error=${e.message}", e)
+                }
+            }
+        }
     }
 
     fun declineOffer(orderId: String, serviceType: String, userPrefs: UserPreferencesRepository) {
