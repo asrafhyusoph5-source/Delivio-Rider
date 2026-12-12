@@ -225,20 +225,16 @@ fun AppNavigation(
                         }
                     },
                     onOpenConnectionTest = {
-                        if (com.example.BuildConfig.DEBUG) {
-                            navController.navigate(NavRoutes.CONNECTION_TEST)
-                        }
+                        navController.navigate(NavRoutes.CONNECTION_TEST)
                     }
                 )
             }
 
-            if (com.example.BuildConfig.DEBUG) {
-                composable(NavRoutes.CONNECTION_TEST) {
-                    ConnectionTestScreen(
-                        viewModel = viewModel,
-                        onBack = { navController.popBackStack() }
-                    )
-                }
+            composable(NavRoutes.CONNECTION_TEST) {
+                ConnectionTestScreen(
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() }
+                )
             }
 
             composable(NavRoutes.SUPPORT) {

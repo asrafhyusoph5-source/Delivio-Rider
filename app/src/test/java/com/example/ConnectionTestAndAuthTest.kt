@@ -31,7 +31,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w411dp-h891dp")
+@Config(sdk = [36], qualifiers = "w411dp-h891dp")
 class ConnectionTestAndAuthTest {
 
     @get:Rule
@@ -79,27 +79,89 @@ class ConnectionTestAndAuthTest {
             sameFirebaseAppInstance = false,
             extraFirebaseApps = listOf("secondary (project=other-proj, appId=1:2:android:3)"),
             hasSecondaryFirestoreInstance = true,
-            secondaryFirestoreDescription = "repoDb(secondary) != default([DEFAULT])"
+            secondaryFirestoreDescription = "repoDb(secondary) != default([DEFAULT])",
+            hasCustomFirebaseOptions = true,
+            customFirebaseOptionsDescription = "[DEFAULT](projectId=other-proj)"
         )
         val (instFail, sameFail) = ConnectionSelfTestRunner.evaluateInstanceSnapshot(withSecondAppAndDb)
         assertEquals(ConnectionCheckStatus.FAIL, instFail.status)
         assertTrue(instFail.summary.contains("secondary"))
         assertTrue(instFail.summary.contains("second Firestore instance"))
+        assertTrue(instFail.summary.contains("custom FirebaseOptions"))
         assertEquals(ConnectionCheckStatus.FAIL, sameFail.status)
         assertTrue(sameFail.summary.contains("Mismatch"))
     }
 
     @Test
-    fun connectionTestContent_displaysAllRequiredValuesAndExactFieldsList() {
+    fun connectionSelfTestReport_formatsConnectionFactsLinesForSignedInAndNullUser() {
+        val signedInReport = ConnectionSelfTestReport(
+            projectId = "delivio-371d3",
+            applicationId = "1:490983557590:android:badecc9a93ba750e467c77",
+            appName = "[DEFAULT]",
+            databaseId = "(default)",
+            authAppName = "[DEFAULT]",
+            authProjectId = "delivio-371d3",
+            authApplicationId = "1:490983557590:android:badecc9a93ba750e467c77",
+            sameFirebaseApp = true,
+            authUid = "rider_uid_123",
+            tokenObtained = true,
+            tokenStatusText = "YES (len=888)",
+            appCheckTokenObtained = true,
+            appCheckStatusText = "YES (len=320)",
+            testedOrderId = "order_abc",
+            orderReadResultText = "SUCCESS (status='Ready', serviceType='food', riderId=null)",
+            riderWriteResultText = "SUCCESS",
+            secondFirebaseAppSummary = "NO",
+            secondFirestoreSummary = "NO",
+            customFirebaseOptionsSummary = "NO"
+        )
+        val lines = signedInReport.toConnectionFactsLines()
+        assertEquals(7, lines.size)
+        assertTrue(lines[0].contains("uid: rider_uid_123"))
+        assertTrue(lines[0].contains("getIdToken(true): YES (len=888)"))
+        assertTrue(lines[1].contains("name=[DEFAULT], projectId=delivio-371d3"))
+        assertTrue(lines[1].contains("databaseId=(default)"))
+        assertTrue(lines[2].contains("sameApp=true"))
+        assertTrue(lines[3].contains("App Check token: YES (len=320)"))
+        assertTrue(lines[4].contains("Read orders/order_abc: SUCCESS"))
+        assertTrue(lines[5].contains("Write riders/rider_uid_123.lastSeenAt = serverTimestamp(): SUCCESS"))
+        assertTrue(lines[6].contains("secondFirebaseApp=NO | secondFirestore=NO | customFirebaseOptions=NO"))
+
+        val signedOutReport = signedInReport.copy(
+            authUid = null,
+            tokenObtained = false,
+            tokenStatusText = "NO (currentUser is NULL)",
+            appCheckTokenObtained = false,
+            appCheckStatusText = "NONE (No AppCheckProvider installed)",
+            orderReadResultText = "ERROR (PERMISSION_DENIED)",
+            riderWriteResultText = "SKIPPED (currentUser is NULL)"
+        )
+        val nullLines = signedOutReport.toConnectionFactsLines()
+        assertEquals(7, nullLines.size)
+        assertTrue(nullLines[0].contains("uid: NULL"))
+        assertTrue(nullLines[0].contains("getIdToken(true): NO"))
+        assertTrue(nullLines[3].contains("No AppCheckProvider"))
+        assertTrue(nullLines[5].contains("riders/(null).lastSeenAt"))
+    }
+
+    @Test
+    fun connectionTestContent_displaysAllRequiredValuesConnectionFactsAndExactFieldsList() {
         val report = ConnectionSelfTestReport(
             projectId = "delivio-371d3",
             applicationId = "1:490983557590:android:badecc9a93ba750e467c77",
             appName = "[DEFAULT]",
             databaseId = "(default)",
+            authAppName = "[DEFAULT]",
+            authProjectId = "delivio-371d3",
+            authApplicationId = "1:490983557590:android:badecc9a93ba750e467c77",
+            sameFirebaseApp = true,
             authUid = "rider_uid_123",
             tokenObtained = true,
+            tokenStatusText = "YES (len=900)",
             appCheckTokenObtained = true,
             testedOrderId = "order_ready_1",
+            orderReadResultText = "SUCCESS (status='Ready')",
+            riderWriteResultText = "SUCCESS",
             checks = listOf(
                 ConnectionCheckResult(
                     key = "auth_current_user",
@@ -138,6 +200,12 @@ class ConnectionTestAndAuthTest {
         }
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithText("Connection test").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("connection_test_list")
+            .performScrollToNode(hasTestTag("connection_facts_card"))
+        composeRule.onNodeWithTag("connection_facts_card").assertIsDisplayed()
+
         composeRule.onNodeWithTag("connection_test_list")
             .performScrollToNode(hasTestTag("connection_test_summary_card"))
         composeRule.onNodeWithTag("connection_test_summary_card").assertIsDisplayed()
@@ -159,15 +227,62 @@ class ConnectionTestAndAuthTest {
         assertEquals(1, runClicks)
 
         val exported = report.toShareableText()
-        assertTrue(exported.contains("Project ID: delivio-371d3"))
-        assertTrue(exported.contains("Firestore Database ID: (default)"))
-        assertTrue(exported.contains("Auth UID: rider_uid_123"))
-        assertTrue(exported.contains("ID Token Obtained (getIdToken(true)): true"))
+        assertTrue(exported.contains("Connection Facts:"))
+        assertTrue(exported.contains("FirebaseAuth.currentUser uid: rider_uid_123 | getIdToken(true): YES (len=900)"))
+        assertTrue(exported.contains("Read orders/order_ready_1: SUCCESS (status='Ready')"))
+        assertTrue(exported.contains("Write riders/rider_uid_123.lastSeenAt = serverTimestamp(): SUCCESS"))
         assertFalse(exported.contains("dryRunExecuted: YES"))
     }
 
     @Test
-    fun settingsScreen_showsConnectionTestOnlyWhenDebugEnabled() {
+    fun acceptOrderErrorDialog_printsConnectionFactsAtTopOfDetailsAndClipboard() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val facts = listOf(
+            "FirebaseAuth.currentUser uid: rider_uid_123 | getIdToken(true): YES (len=800)",
+            "Firestore FirebaseApp: name=[DEFAULT], projectId=delivio-371d3, applicationId=1:490983557590:android:badecc9a93ba750e467c77, databaseId=(default)",
+            "Auth FirebaseApp: name=[DEFAULT], projectId=delivio-371d3, applicationId=1:490983557590:android:badecc9a93ba750e467c77, sameApp=true",
+            "Read orders/CHkjnrYWxjOsKC3E3rV1: SUCCESS",
+            "Write riders/rider_uid_123.lastSeenAt = serverTimestamp(): SUCCESS",
+            "Extra instances/options: secondFirebaseApp=NO | secondFirestore=NO | customFirebaseOptions=NO"
+        )
+        val details = com.example.data.models.AcceptOrderErrorDetails(
+            exceptionMessage = "PERMISSION_DENIED: Missing or insufficient permissions.",
+            orderId = "CHkjnrYWxjOsKC3E3rV1",
+            currentStatus = "Ready",
+            authUid = "rider_uid_123",
+            fieldsWritten = mapOf("riderId" to "rider_uid_123"),
+            shortMessage = "Permission denied while accepting this order.",
+            connectionFactsLines = facts
+        )
+
+        composeRule.setContent {
+            DelivioRiderTheme {
+                com.example.ui.components.AcceptOrderErrorDialog(
+                    errorDetails = details,
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("accept_error_details_button").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("accept_error_connection_facts_card").assertIsDisplayed()
+        composeRule.onNodeWithText("CONNECTION FACTS").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("copy_error_details_button").performClick()
+        composeRule.waitForIdle()
+
+        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+        assertTrue(copied.contains("CONNECTION FACTS:"))
+        assertTrue(copied.contains("FirebaseAuth.currentUser uid: rider_uid_123 | getIdToken(true): YES (len=800)"))
+        assertTrue(copied.contains("Extra instances/options: secondFirebaseApp=NO | secondFirestore=NO | customFirebaseOptions=NO"))
+    }
+
+    @Test
+    fun settingsScreen_showsConnectionTestByDefault() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = RiderViewModel(app)
         var opened = false
@@ -178,8 +293,7 @@ class ConnectionTestAndAuthTest {
                     viewModel = vm,
                     onBack = {},
                     onLogout = {},
-                    onOpenConnectionTest = { opened = true },
-                    showConnectionTest = true
+                    onOpenConnectionTest = { opened = true }
                 )
             }
         }
@@ -191,7 +305,7 @@ class ConnectionTestAndAuthTest {
     }
 
     @Test
-    fun settingsScreen_hidesConnectionTestWhenDebugDisabled() {
+    fun settingsScreen_hidesConnectionTestWhenExplicitlyDisabled() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = RiderViewModel(app)
 
@@ -210,5 +324,61 @@ class ConnectionTestAndAuthTest {
 
         composeRule.onNodeWithTag("logout_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("connection_test_row").assertDoesNotExist()
+    }
+
+    @Test
+    fun riderQuoteToFirestoreMap_usesConcreteTimestampWhenServerTimestampDisabled() {
+        val quote = com.example.data.models.RiderQuote(
+            pickupKm = 1.5,
+            pickupFee = 15.0,
+            deliveryFee = 45.0,
+            batchIndex = 1,
+            commissionRate = 10.0,
+            commissionAmount = 6.0,
+            gross = 60.0,
+            net = 54.0,
+            calculatedAtMillis = 1_700_000_000_000L,
+            ratesVersion = 2L
+        )
+        val map = quote.toFirestoreMap(useServerTimestamp = false)
+        assertTrue(map["calculatedAt"] is com.google.firebase.Timestamp)
+        assertFalse(map["calculatedAt"] is com.google.firebase.firestore.FieldValue)
+    }
+
+    @Test
+    fun acceptOrderChecks_flagsMissingUserOrRiderDocInsteadOfMasking() {
+        val missingUserChecks = com.example.data.models.AcceptOrderRules.evaluateAcceptChecks(
+            myUid = "uid_123",
+            riderStatus = "active",
+            riderAllowedServices = listOf("food"),
+            riderTopLevelVehicleType = "motorcycle",
+            orderServiceType = "food",
+            orderVehicleType = "",
+            orderCityId = "puerto-princesa",
+            isCityServiceOn = true,
+            excludeRiderIds = emptyList(),
+            onHold = false,
+            isCashOrder = true,
+            userWalletBalance = null,
+            orderRiderId = "",
+            orderFulfillment = "delivery",
+            orderPaymentMethod = "cod",
+            orderStatus = "Ready",
+            orderRiderIdIsNull = true,
+            userRole = null,
+            userDocExists = false,
+            userRoleValidForRules = false,
+            userRoleRawDesc = "SERVER READ FAILED (PERMISSION_DENIED)",
+            riderDocExists = false,
+            riderStatusValidForRules = false,
+            riderStatusRawDesc = "SERVER READ FAILED (PERMISSION_DENIED)",
+            walletBalanceValidNumberForRules = false,
+            walletBalanceRawDesc = "SERVER READ FAILED (PERMISSION_DENIED)"
+        )
+        val statusChk = missingUserChecks.first { it.key == "rider_status" }
+        val walletChk = missingUserChecks.first { it.key == "cod_wallet" }
+        assertFalse(statusChk.passed)
+        assertFalse(walletChk.passed)
+        assertTrue(walletChk.detail.contains("SERVER READ FAILED"))
     }
 }

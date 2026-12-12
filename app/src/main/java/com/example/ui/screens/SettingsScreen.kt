@@ -32,7 +32,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.BuildConfig
 import com.example.ui.theme.DelivioRed
 import com.example.util.CrashReportEntry
 import com.example.util.CrashReportStore
@@ -48,7 +47,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onLogout: () -> Unit,
     onOpenConnectionTest: () -> Unit = {},
-    showConnectionTest: Boolean = BuildConfig.DEBUG
+    showConnectionTest: Boolean = true
 ) {
     val context = LocalContext.current
     val isDarkMode by viewModel.isDarkMode.collectAsState()
@@ -287,7 +286,7 @@ fun SettingsScreen(
                                     Column {
                                         Text("Connection test", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                         Text(
-                                            "Debug self-test for Auth, FirebaseApp, Firestore & rules",
+                                            "Self-test for Auth, FirebaseApp, Firestore & rules",
                                             fontSize = 12.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

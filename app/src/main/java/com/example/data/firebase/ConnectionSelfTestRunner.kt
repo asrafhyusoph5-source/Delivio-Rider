@@ -8,6 +8,7 @@ import com.example.data.models.Rider
 import com.example.data.models.StatusHistoryHelper
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.Timestamp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.auth.FirebaseAuth
@@ -39,29 +40,62 @@ data class ConnectionSelfTestReport(
     val applicationId: String = "",
     val appName: String = "",
     val databaseId: String = "",
+    val authAppName: String = "",
+    val authProjectId: String = "",
+    val authApplicationId: String = "",
+    val sameFirebaseApp: Boolean = true,
     val authUid: String? = null,
     val tokenObtained: Boolean = false,
+    val tokenStatusText: String = "",
     val appCheckTokenObtained: Boolean? = null,
+    val appCheckStatusText: String = "",
     val testedOrderId: String? = null,
+    val orderReadResultText: String = "",
+    val riderWriteResultText: String = "",
+    val secondFirebaseAppSummary: String = "NO",
+    val secondFirestoreSummary: String = "NO",
+    val customFirebaseOptionsSummary: String = "NO",
     val checks: List<ConnectionCheckResult> = emptyList(),
     val exactUpdatedFields: List<Pair<String, String>> = emptyList()
 ) {
     val allRequiredPassed: Boolean
         get() = checks.isNotEmpty() && checks.none { it.status == ConnectionCheckStatus.FAIL }
 
+    fun toConnectionFactsLines(): List<String> {
+        val uidDisplay = authUid?.takeIf { it.isNotBlank() } ?: "NULL"
+        val tokenDisplay = tokenStatusText.ifBlank { if (tokenObtained) "YES" else "NO" }
+        val orderPath = testedOrderId?.takeIf { it.isNotBlank() }?.let { "orders/$it" } ?: "orders/(none)"
+        val riderPath = authUid?.takeIf { it.isNotBlank() }?.let { "riders/$it.lastSeenAt" } ?: "riders/(null).lastSeenAt"
+        val appCheckDisplay = appCheckStatusText.ifBlank {
+            when (appCheckTokenObtained) {
+                true -> "YES (token obtained)"
+                false -> "NO (failed or no AppCheckProvider)"
+                null -> "not tested"
+            }
+        }
+        return listOf(
+            "FirebaseAuth.currentUser uid: $uidDisplay | getIdToken(true): $tokenDisplay",
+            "Firestore FirebaseApp: name=${appName.ifBlank { "(unknown)" }}, projectId=${projectId.ifBlank { "(unknown)" }}, applicationId=${applicationId.ifBlank { "(unknown)" }}, databaseId=${databaseId.ifBlank { "(unknown)" }}",
+            "Auth FirebaseApp: name=${authAppName.ifBlank { appName.ifBlank { "(unknown)" } }}, projectId=${authProjectId.ifBlank { projectId.ifBlank { "(unknown)" } }}, applicationId=${authApplicationId.ifBlank { applicationId.ifBlank { "(unknown)" } }}, sameApp=$sameFirebaseApp",
+            "App Check token: $appCheckDisplay",
+            "Read $orderPath: ${orderReadResultText.ifBlank { "(not run)" }}",
+            "Write $riderPath = serverTimestamp(): ${riderWriteResultText.ifBlank { "(not run)" }}",
+            "Extra instances/options: secondFirebaseApp=$secondFirebaseAppSummary | secondFirestore=$secondFirestoreSummary | customFirebaseOptions=$customFirebaseOptionsSummary"
+        )
+    }
+
     fun toShareableText(): String = buildString {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US)
-        appendLine("=== DELIVIO DRIVER CONNECTION SELF-TEST ===")
+        appendLine("=== DELIVIO DRIVER CONNECTION TEST ===")
         appendLine("Time: ${fmt.format(Date(ranAtMillis))}")
-        appendLine("FirebaseApp Name: $appName")
-        appendLine("Project ID: $projectId")
-        appendLine("Application ID: $applicationId")
-        appendLine("Firestore Database ID: $databaseId")
-        appendLine("Auth UID: ${authUid ?: "null"}")
-        appendLine("ID Token Obtained (getIdToken(true)): $tokenObtained")
-        appendLine("App Check Token Obtained: ${appCheckTokenObtained?.toString() ?: "not configured"}")
-        appendLine("Target Order ID: ${testedOrderId ?: "(none)"}")
         appendLine("Overall Result: ${if (allRequiredPassed) "PASS" else "FAIL"}")
+        appendLine()
+        appendLine("Connection Facts:")
+        toConnectionFactsLines().forEach { line ->
+            appendLine("  • $line")
+        }
+        appendLine()
+        appendLine("App Check Token Obtained: ${appCheckTokenObtained?.toString() ?: "not configured"}")
         appendLine()
         appendLine("Checks:")
         checks.forEach { item ->
@@ -95,7 +129,9 @@ object ConnectionSelfTestRunner {
         val sameFirebaseAppInstance: Boolean,
         val extraFirebaseApps: List<String>,
         val hasSecondaryFirestoreInstance: Boolean,
-        val secondaryFirestoreDescription: String?
+        val secondaryFirestoreDescription: String?,
+        val hasCustomFirebaseOptions: Boolean = false,
+        val customFirebaseOptionsDescription: String? = null
     )
 
     fun evaluateInstanceSnapshot(snapshot: FirebaseInstanceSnapshot): Pair<ConnectionCheckResult, ConnectionCheckResult> {
@@ -104,14 +140,16 @@ object ConnectionSelfTestRunner {
         val isExpectedDb = snapshot.databaseId == FirebaseClientProvider.EXPECTED_DATABASE_ID
         val hasExtraApps = snapshot.extraFirebaseApps.isNotEmpty()
         val hasExtraDb = snapshot.hasSecondaryFirestoreInstance
+        val hasCustomOptions = snapshot.hasCustomFirebaseOptions
 
-        val instancePassed = isDefaultName && isExpectedProject && isExpectedDb && !hasExtraApps && !hasExtraDb
+        val instancePassed = isDefaultName && isExpectedProject && isExpectedDb && !hasExtraApps && !hasExtraDb && !hasCustomOptions
         val failureReasons = buildList {
             if (!isDefaultName) add("app.name='${snapshot.appName}' (expected '${FirebaseApp.DEFAULT_APP_NAME}')")
             if (!isExpectedProject) add("projectId='${snapshot.projectId}' (expected '${FirebaseClientProvider.EXPECTED_PROJECT_ID}')")
             if (!isExpectedDb) add("databaseId='${snapshot.databaseId}' (expected '${FirebaseClientProvider.EXPECTED_DATABASE_ID}')")
             if (hasExtraApps) add("extra FirebaseApp(s): ${snapshot.extraFirebaseApps.joinToString(", ")}")
             if (hasExtraDb) add("second Firestore instance: ${snapshot.secondaryFirestoreDescription ?: "mismatch"}")
+            if (hasCustomOptions) add("custom FirebaseOptions: ${snapshot.customFirebaseOptionsDescription ?: "mismatch"}")
         }
 
         val repoInstanceCheck = ConnectionCheckResult(
@@ -199,6 +237,29 @@ object ConnectionSelfTestRunner {
             "repoDb(app=${repoApp.name}, dbId=$resolvedDbId, id=${System.identityHashCode(repoDb)}) != default(app=${defaultApp?.name}, dbId=${FirebaseClientProvider.EXPECTED_DATABASE_ID}, id=${canonicalDefaultDb?.let { System.identityHashCode(it) }})"
         } else null
 
+        val resourceOptions = try {
+            FirebaseOptions.fromResource(appCtx)
+        } catch (_: Throwable) {
+            null
+        }
+        val customOptionsMismatches = allApps.mapNotNull { app ->
+            if (resourceOptions == null) {
+                if (app.name != FirebaseApp.DEFAULT_APP_NAME) {
+                    "${app.name}(project=${app.options.projectId})"
+                } else null
+            } else {
+                val opts = app.options
+                val diffs = buildList {
+                    if (opts.projectId != resourceOptions.projectId) add("projectId=${opts.projectId}")
+                    if (opts.applicationId != resourceOptions.applicationId) add("appId=${opts.applicationId}")
+                    if (opts.apiKey != resourceOptions.apiKey) add("apiKey differs")
+                }
+                if (diffs.isNotEmpty()) "${app.name}(${diffs.joinToString(",")})" else null
+            }
+        }
+        val hasCustomOptions = customOptionsMismatches.isNotEmpty()
+        val customOptionsDesc = if (hasCustomOptions) customOptionsMismatches.joinToString("; ") else null
+
         val snapshot = FirebaseInstanceSnapshot(
             appName = repoApp.name,
             projectId = repoApp.options.projectId.orEmpty(),
@@ -210,7 +271,9 @@ object ConnectionSelfTestRunner {
             sameFirebaseAppInstance = (repoApp === repoAuthApp) && (defaultApp == null || repoApp === defaultApp) && repoApp.name == repoAuthApp.name,
             extraFirebaseApps = extraApps,
             hasSecondaryFirestoreInstance = hasSecondFirestore,
-            secondaryFirestoreDescription = secondFirestoreDesc
+            secondaryFirestoreDescription = secondFirestoreDesc,
+            hasCustomFirebaseOptions = hasCustomOptions,
+            customFirebaseOptionsDescription = customOptionsDesc
         )
 
         val (instanceCheck, sameAppCheck) = evaluateInstanceSnapshot(snapshot)
@@ -221,15 +284,17 @@ object ConnectionSelfTestRunner {
         val currentUser = repoAuth.currentUser
         val uid = currentUser?.uid
         var tokenObtained = false
+        var tokenStatusText: String
         val authCheck = if (currentUser == null) {
+            tokenStatusText = "NO (currentUser is NULL)"
             ConnectionCheckResult(
                 key = "auth_current_user",
                 title = "FirebaseAuth.currentUser & ID token",
                 status = ConnectionCheckStatus.FAIL,
-                summary = "currentUser is null (uid=null, token=false)",
+                summary = "currentUser is NULL (uid=NULL, token=false)",
                 details = listOf(
                     "currentUser == null: true",
-                    "uid: null",
+                    "uid: NULL",
                     "getIdToken(true): skipped (not signed in)"
                 )
             )
@@ -244,6 +309,7 @@ object ConnectionSelfTestRunner {
                 } else {
                     "unknown"
                 }
+                tokenStatusText = if (tokenObtained) "YES (len=${token!!.length}, exp=$expStr)" else "NO (empty token)"
                 ConnectionCheckResult(
                     key = "auth_current_user",
                     title = "FirebaseAuth.currentUser & ID token",
@@ -262,6 +328,7 @@ object ConnectionSelfTestRunner {
                 )
             } catch (e: Exception) {
                 val root = unwrapException(e)
+                tokenStatusText = "ERROR (${formatException(root)})"
                 ConnectionCheckResult(
                     key = "auth_current_user",
                     title = "FirebaseAuth.currentUser & ID token",
@@ -281,6 +348,7 @@ object ConnectionSelfTestRunner {
 
         // 4. App Check token status
         var appCheckTokenObtained: Boolean? = null
+        var appCheckStatusText: String
         val appCheckResult = try {
             val appCheck = if (defaultApp != null) {
                 FirebaseAppCheck.getInstance(defaultApp)
@@ -291,6 +359,7 @@ object ConnectionSelfTestRunner {
             val tok = tokenRes?.token
             if (!tok.isNullOrBlank()) {
                 appCheckTokenObtained = true
+                appCheckStatusText = "YES (len=${tok.length})"
                 ConnectionCheckResult(
                     key = "app_check",
                     title = "Firebase App Check token",
@@ -303,6 +372,7 @@ object ConnectionSelfTestRunner {
                 )
             } else {
                 appCheckTokenObtained = false
+                appCheckStatusText = "NO (empty token)"
                 ConnectionCheckResult(
                     key = "app_check",
                     title = "Firebase App Check token",
@@ -316,6 +386,11 @@ object ConnectionSelfTestRunner {
             val msg = formatException(root)
             val noProvider = msg.contains("No AppCheckProvider", ignoreCase = true)
             appCheckTokenObtained = false
+            appCheckStatusText = if (noProvider) {
+                "NONE (No AppCheckProvider installed)"
+            } else {
+                "ERROR ($msg)"
+            }
             ConnectionCheckResult(
                 key = "app_check",
                 title = "Firebase App Check token",
@@ -339,7 +414,9 @@ object ConnectionSelfTestRunner {
         var fetchedOrderServiceType: String? = targetOrder?.serviceType
         var fetchedOrderStatus: String? = targetOrder?.status
 
+        var orderReadResultText: String
         val orderReadCheck = if (effectiveOrderId == null) {
+            orderReadResultText = "SKIPPED (no current offer/order ID)"
             ConnectionCheckResult(
                 key = "read_current_order",
                 title = "Read orders/{id} of current offer",
@@ -353,6 +430,7 @@ object ConnectionSelfTestRunner {
                     repoDb.collection("orders").document(effectiveOrderId).get(Source.SERVER)
                 )
                 if (!snap.exists()) {
+                    orderReadResultText = "NOT_FOUND (read ok, doc missing)"
                     ConnectionCheckResult(
                         key = "read_current_order",
                         title = "Read orders/$effectiveOrderId (server)",
@@ -370,6 +448,7 @@ object ConnectionSelfTestRunner {
                     val onHold = snap.get("onHold")?.toString()
                     fetchedOrderServiceType = serviceType ?: fetchedOrderServiceType
                     fetchedOrderStatus = status ?: fetchedOrderStatus
+                    orderReadResultText = "SUCCESS (status='$status', serviceType='$serviceType', riderId=${riderId ?: "null"})"
                     ConnectionCheckResult(
                         key = "read_current_order",
                         title = "Read orders/$effectiveOrderId (server)",
@@ -389,6 +468,7 @@ object ConnectionSelfTestRunner {
                 }
             } catch (e: Exception) {
                 val root = unwrapException(e)
+                orderReadResultText = "ERROR (${formatException(root)})"
                 ConnectionCheckResult(
                     key = "read_current_order",
                     title = "Read orders/$effectiveOrderId (server)",
@@ -404,7 +484,9 @@ object ConnectionSelfTestRunner {
         checks.add(orderReadCheck)
 
         // 6. Harmless write on riders/{myUid}: set lastSeenAt = serverTimestamp()
+        var riderWriteResultText: String
         val riderWriteCheck = if (uid.isNullOrBlank()) {
+            riderWriteResultText = "SKIPPED (currentUser is NULL)"
             ConnectionCheckResult(
                 key = "write_rider_last_seen",
                 title = "Write riders/{myUid}.lastSeenAt",
@@ -419,6 +501,7 @@ object ConnectionSelfTestRunner {
                     repoDb.collection("riders").document(uid)
                         .update("lastSeenAt", FieldValue.serverTimestamp())
                 )
+                riderWriteResultText = "SUCCESS"
                 ConnectionCheckResult(
                     key = "write_rider_last_seen",
                     title = "Write $riderPath.lastSeenAt",
@@ -432,6 +515,7 @@ object ConnectionSelfTestRunner {
                 )
             } catch (e: Exception) {
                 val root = unwrapException(e)
+                riderWriteResultText = "ERROR (${formatException(root)})"
                 ConnectionCheckResult(
                     key = "write_rider_last_seen",
                     title = "Write $riderPath.lastSeenAt",
@@ -483,7 +567,7 @@ object ConnectionSelfTestRunner {
             batchId = targetOrder?.batchId ?: "<batchId>",
             batchIndex = 1,
             feeEstimate = targetOrder?.riderFeeEstimate ?: 0.0,
-            riderQuoteMap = targetOrder?.riderQuote?.toFirestoreMap(useServerTimestamp = true),
+            riderQuoteMap = targetOrder?.riderQuote?.toFirestoreMap(useServerTimestamp = false),
             statusHistoryValue = FieldValue.arrayUnion(previewHistory),
             updatedAtValue = FieldValue.serverTimestamp()
         )
@@ -495,7 +579,7 @@ object ConnectionSelfTestRunner {
                 val desc = when (key) {
                     "statusHistory" -> "FieldValue.arrayUnion([status='${previewHistory["status"]}', at=${StatusHistoryHelper.describeAtType(previewHistory["at"])}])"
                     "updatedAt" -> "FieldValue.serverTimestamp()"
-                    "riderQuote" -> "Map(net=..., computedAt=serverTimestamp(), ...)"
+                    "riderQuote" -> "Map(net=..., calculatedAt=Timestamp (Firestore Timestamp), ...)"
                     "riderVehicle" -> "Map(type, plate, model, color)"
                     "riderPhotoUrl" -> if ((value as? String).isNullOrBlank()) "\"\"" else "(url string)"
                     else -> value?.toString() ?: "null"
@@ -520,10 +604,21 @@ object ConnectionSelfTestRunner {
             applicationId = snapshot.applicationId,
             appName = snapshot.appName,
             databaseId = snapshot.databaseId,
+            authAppName = repoAuthApp.name,
+            authProjectId = repoAuthApp.options.projectId.orEmpty(),
+            authApplicationId = repoAuthApp.options.applicationId,
+            sameFirebaseApp = snapshot.sameFirebaseAppInstance,
             authUid = uid,
             tokenObtained = tokenObtained,
+            tokenStatusText = tokenStatusText,
             appCheckTokenObtained = appCheckTokenObtained,
+            appCheckStatusText = appCheckStatusText,
             testedOrderId = effectiveOrderId,
+            orderReadResultText = orderReadResultText,
+            riderWriteResultText = riderWriteResultText,
+            secondFirebaseAppSummary = if (extraApps.isEmpty()) "NO" else "YES (${extraApps.joinToString(", ")})",
+            secondFirestoreSummary = if (!hasSecondFirestore) "NO" else "YES ($secondFirestoreDesc)",
+            customFirebaseOptionsSummary = if (!hasCustomOptions) "NO" else "YES ($customOptionsDesc)",
             checks = checks,
             exactUpdatedFields = exactFieldsList
         )

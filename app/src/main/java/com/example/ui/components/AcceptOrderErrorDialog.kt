@@ -100,13 +100,30 @@ fun AcceptOrderErrorDialog(
     val resolvedRawStatus = errorDetails.rawStatus ?: errorDetails.currentStatus.ifBlank { null }
     val resolvedAtType = errorDetails.statusHistoryAtType.ifBlank { "(not recorded)" }
 
+    val resolvedConnectionFacts = remember(errorDetails.connectionFactsLines, errorDetails.authUid, errorDetails.orderId) {
+        if (errorDetails.connectionFactsLines.isNotEmpty()) {
+            errorDetails.connectionFactsLines
+        } else {
+            val uidDisplay = errorDetails.authUid.ifBlank { "NULL" }
+            val orderPath = errorDetails.orderId.takeIf { it.isNotBlank() }?.let { "orders/$it" } ?: "orders/(none)"
+            listOf(
+                "FirebaseAuth.currentUser uid: $uidDisplay | getIdToken(true): (not collected)",
+                "Target order path: $orderPath"
+            )
+        }
+    }
+
     val clipboardText = buildString {
         appendLine("=== ACCEPT ORDER ERROR ===")
+        appendLine("CONNECTION FACTS:")
+        resolvedConnectionFacts.forEach { factLine ->
+            appendLine("  • $factLine")
+        }
         appendLine("Summary: $resolvedShortMessage")
         appendLine("Exception Message: ${errorDetails.exceptionMessage}")
         appendLine("Order ID: ${errorDetails.orderId}")
         appendLine("Order Current Status: ${errorDetails.currentStatus}")
-        appendLine("FirebaseAuth UID: ${errorDetails.authUid}")
+        appendLine("FirebaseAuth UID: ${errorDetails.authUid.ifBlank { "NULL" }}")
         appendLine("Raw Order & Write Values:")
         appendLine("  order.serviceType: ${formatExactRaw(errorDetails.rawServiceType)}")
         appendLine("  order.vehicleType: ${formatExactRaw(errorDetails.rawVehicleType)}")
@@ -275,6 +292,37 @@ fun AcceptOrderErrorDialog(
                             .verticalScroll(scrollState),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("accept_error_connection_facts_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "CONNECTION FACTS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                resolvedConnectionFacts.forEach { factLine ->
+                                    Text(
+                                        text = "• $factLine",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
                         Text(
                             text = "Writes in this accept",
                             style = MaterialTheme.typography.titleSmall,

@@ -89,7 +89,7 @@ fun ConnectionTestContent(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Connection test (Debug)", fontWeight = FontWeight.Bold) },
+                title = { Text("Connection test", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("connection_test_back_button")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -188,6 +188,10 @@ fun ConnectionTestContent(
 
             if (report != null) {
                 item {
+                    ConnectionFactsCard(facts = report.toConnectionFactsLines())
+                }
+
+                item {
                     SummaryMetadataCard(report = report)
                 }
 
@@ -197,6 +201,48 @@ fun ConnectionTestContent(
 
                 item {
                     ExactUpdatedFieldsCard(fields = report.exactUpdatedFields)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionFactsCard(facts: List<String>) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("connection_facts_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "Connection Facts",
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                facts.forEach { line ->
+                    Text(
+                        text = "• $line",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
                 }
             }
         }

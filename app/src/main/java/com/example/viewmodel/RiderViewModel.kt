@@ -1023,16 +1023,23 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _isAuthLoading.value = true
-        db.collection("users").document(uid).get()
+        db.collection("users").document(uid).get(com.google.firebase.firestore.Source.SERVER)
             .addOnSuccessListener { userDoc ->
-                val role = userDoc.getString("role")
+                val role = userDoc.getString("role")?.trim()?.lowercase(java.util.Locale.US)
                 if (role == "rider") {
-                    // Check riders/{uid}.status
-                    db.collection("riders").document(uid).get()
+                    // Check riders/{uid} exists & status == active (matches Firestore rules isActiveRider())
+                    db.collection("riders").document(uid).get(com.google.firebase.firestore.Source.SERVER)
                         .addOnSuccessListener { riderDoc ->
                             _isAuthLoading.value = false
-                            val status = riderDoc.getString("status") ?: "active"
-                            if (status != "active") {
+                            if (!riderDoc.exists()) {
+                                _isBlocked.value = "Rider profile riders/$uid does not exist. Please contact support."
+                                _applicationState.value = null
+                                _needsRegistration.value = false
+                                _isLoggedIn.value = false
+                                return@addOnSuccessListener
+                            }
+                            val status = (riderDoc.getString("status") ?: "active").trim()
+                            if (!status.equals("active", ignoreCase = true)) {
                                 _isBlocked.value = "Your rider account is currently $status. Please contact support."
                                 _applicationState.value = null
                                 _needsRegistration.value = false

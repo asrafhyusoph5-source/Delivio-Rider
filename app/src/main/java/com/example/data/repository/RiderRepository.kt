@@ -246,6 +246,14 @@ class RiderRepository(
         )
     }
 
+    private fun collectConnectionFactsSafe(orderId: String?): List<String> {
+        return try {
+            runConnectionSelfTest(manualOrderId = orderId?.takeIf { it.isNotBlank() }).toConnectionFactsLines()
+        } catch (t: Throwable) {
+            listOf("Connection test error: ${t.message ?: t::class.java.simpleName}")
+        }
+    }
+
     private val _riderTransactions = MutableStateFlow<List<WalletTransaction>>(emptyList())
     private val _customerTransactions = MutableStateFlow<List<WalletTransaction>>(emptyList())
 
@@ -548,7 +556,7 @@ class RiderRepository(
         val reqVersion = order.pricing?.ratesVersion ?: 0L
         if (reqVersion > 0L && !ratesByVersion.containsKey(reqVersion)) {
             val cityId = order.cityId.ifBlank { currentRatesCityId.orEmpty() }
-            if (cityId.isNotBlank() && requestedRateVersions.add(reqVersion)) {
+            if (auth.currentUser != null && cityId.isNotBlank() && requestedRateVersions.add(reqVersion)) {
                 db.collection("deliveryRates").document(cityId)
                     .collection("versions").document(reqVersion.toString())
                     .get()
@@ -566,6 +574,7 @@ class RiderRepository(
     }
 
     private fun syncDeliveryRates(cityId: String) {
+        if (auth.currentUser == null) return
         if (cityId.isBlank() || cityId == currentRatesCityId) return
         currentRatesCityId = cityId
         ratesByVersion.clear()
@@ -783,7 +792,7 @@ class RiderRepository(
         customerTransactionsListener?.remove()
         customerTransactionsListener = null
 
-        if (linkedUid != null) {
+        if (linkedUid != null && auth.currentUser != null) {
             // Live balance from users/{linkedCustomerUid}.walletBalance
             linkedUserListener = db.collection("users").document(linkedUid)
                 .addSnapshotListener { userDoc, error ->
@@ -1798,6 +1807,7 @@ class RiderRepository(
         delivered: List<Order>,
         userPrefs: UserPreferencesRepository
     ) {
+        if (auth.currentUser?.uid != riderId) return
         val cal = Calendar.getInstance()
         cal.set(Calendar.DAY_OF_MONTH, 1)
         cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -1869,6 +1879,7 @@ class RiderRepository(
 
     // SERVICE TYPE TOGGLE
     fun toggleServiceType(serviceKey: String, enabled: Boolean, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        val authUid = auth.currentUser?.uid ?: run { onError("Not logged in"); return }
         val currentRider = _rider.value ?: run { onError("Rider data not loaded"); return }
         val normKey = OrderStepConstants.normalizeOrderServiceKey(serviceKey)
         if (!currentRider.isServiceAllowedByAdmin(normKey)) {
@@ -1893,7 +1904,7 @@ class RiderRepository(
         }
 
         _rider.value = currentRider.copy(activeServices = updatedActive)
-        db.collection("riders").document(currentRider.uid).update("activeServices", updatedActive)
+        db.collection("riders").document(authUid).update("activeServices", updatedActive)
             .addOnSuccessListener { onSuccess() }
             .addOnFailureListener {
                 _rider.value = currentRider
@@ -1903,6 +1914,7 @@ class RiderRepository(
 
     // ONLINE / OFFLINE TOGGLE
     fun setOnline(online: Boolean, context: Context, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        val authUid = auth.currentUser?.uid ?: run { onError("Not logged in"); return }
         val currentRider = _rider.value ?: run { onError("Rider profile not loaded"); return }
         if (!online && _activeOrders.value.isNotEmpty()) {
             onError("Going offline is blocked while there is an active order")
@@ -1929,7 +1941,7 @@ class RiderRepository(
             RiderLocationService.stop(context)
         }
 
-        db.collection("riders").document(currentRider.uid).update(
+        db.collection("riders").document(authUid).update(
             "isOnline", online,
             "lastSeenAt", FieldValue.serverTimestamp()
         ).addOnSuccessListener {
@@ -1970,23 +1982,30 @@ class RiderRepository(
                 stopListening()
                 _authSessionExpiredEvent.value = "Your sign-in session ended. Please sign in again."
             }
-            onError(
-                AcceptOrderErrorDetails(
-                    exceptionMessage = shortMsg,
-                    orderId = bundle.id,
-                    currentStatus = initialRawStatus,
-                    authUid = authUid,
-                    fieldsWritten = emptyMap(),
-                    shortMessage = shortMsg,
-                    rawServiceType = firstOrder?.serviceType,
-                    rawVehicleType = firstOrder?.vehicleType,
-                    rawFulfillment = firstOrder?.fulfillment,
-                    rawPaymentMethod = firstOrder?.paymentMethod,
-                    rawStatus = initialExactStatus,
-                    rawCityId = firstOrder?.cityId,
-                    statusHistoryAtType = "Not written (session not ready)"
-                )
-            )
+            val targetOrderId = firstOrder?.id ?: bundle.id
+            scope.launch(Dispatchers.IO) {
+                val facts = collectConnectionFactsSafe(targetOrderId)
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onError(
+                        AcceptOrderErrorDetails(
+                            exceptionMessage = shortMsg,
+                            orderId = targetOrderId,
+                            currentStatus = initialRawStatus,
+                            authUid = authUid,
+                            fieldsWritten = emptyMap(),
+                            shortMessage = shortMsg,
+                            rawServiceType = firstOrder?.serviceType,
+                            rawVehicleType = firstOrder?.vehicleType,
+                            rawFulfillment = firstOrder?.fulfillment,
+                            rawPaymentMethod = firstOrder?.paymentMethod,
+                            rawStatus = initialExactStatus,
+                            rawCityId = firstOrder?.cityId,
+                            statusHistoryAtType = "Not written (session not ready)",
+                            connectionFactsLines = facts
+                        )
+                    )
+                }
+            }
             return
         }
 
@@ -2025,24 +2044,30 @@ class RiderRepository(
                 orderRiderIdIsNull = blockedOrder.riderId == null
             )
             val shortMsg = AcceptOrderRules.buildShortFailureMessage(checks, "This service is disabled for your account by admin")
-            onError(
-                AcceptOrderErrorDetails(
-                    exceptionMessage = shortMsg,
-                    orderId = blockedOrder.id,
-                    currentStatus = AcceptOrderRules.formatRawStatus(blockedOrder.status),
-                    authUid = authUid,
-                    fieldsWritten = emptyMap(),
-                    shortMessage = shortMsg,
-                    checks = checks,
-                    rawServiceType = blockedOrder.serviceType,
-                    rawVehicleType = blockedOrder.vehicleType,
-                    rawFulfillment = blockedOrder.fulfillment,
-                    rawPaymentMethod = blockedOrder.paymentMethod,
-                    rawStatus = blockedOrder.status,
-                    rawCityId = blockedOrder.cityId,
-                    statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"])
-                )
-            )
+            scope.launch(Dispatchers.IO) {
+                val facts = collectConnectionFactsSafe(blockedOrder.id)
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onError(
+                        AcceptOrderErrorDetails(
+                            exceptionMessage = shortMsg,
+                            orderId = blockedOrder.id,
+                            currentStatus = AcceptOrderRules.formatRawStatus(blockedOrder.status),
+                            authUid = authUid,
+                            fieldsWritten = emptyMap(),
+                            shortMessage = shortMsg,
+                            checks = checks,
+                            rawServiceType = blockedOrder.serviceType,
+                            rawVehicleType = blockedOrder.vehicleType,
+                            rawFulfillment = blockedOrder.fulfillment,
+                            rawPaymentMethod = blockedOrder.paymentMethod,
+                            rawStatus = blockedOrder.status,
+                            rawCityId = blockedOrder.cityId,
+                            statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry["at"]),
+                            connectionFactsLines = facts
+                        )
+                    )
+                }
+            }
             return
         }
 
@@ -2075,7 +2100,7 @@ class RiderRepository(
                     excludeRiderIds = targetOrd.excludeRiderIds,
                     onHold = targetOrd.onHold,
                     isCashOrder = true,
-                    userWalletBalance = effectiveWalletBalance(),
+                    userWalletBalance = _userWalletBalance.value ?: effectiveWalletBalance(),
                     orderRiderId = targetOrd.riderId.orEmpty(),
                     orderFulfillment = targetOrd.fulfillment,
                     orderPaymentMethod = targetOrd.paymentMethod,
@@ -2084,24 +2109,31 @@ class RiderRepository(
                     orderRiderIdIsNull = targetOrd.riderId == null
                 )
             } else emptyList()
-            onError(
-                AcceptOrderErrorDetails(
-                    exceptionMessage = WalletLedgerHelper.COD_PAUSED_REASON,
-                    orderId = bundle.id,
-                    currentStatus = initialRawStatus,
-                    authUid = authUid,
-                    fieldsWritten = emptyMap(),
-                    shortMessage = WalletLedgerHelper.COD_PAUSED_REASON,
-                    checks = checks,
-                    rawServiceType = targetOrd?.serviceType,
-                    rawVehicleType = targetOrd?.vehicleType,
-                    rawFulfillment = targetOrd?.fulfillment,
-                    rawPaymentMethod = targetOrd?.paymentMethod,
-                    rawStatus = targetOrd?.status,
-                    rawCityId = targetOrd?.cityId,
-                    statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry?.get("at"))
-                )
-            )
+            val targetOrderId = targetOrd?.id ?: bundle.id
+            scope.launch(Dispatchers.IO) {
+                val facts = collectConnectionFactsSafe(targetOrderId)
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onError(
+                        AcceptOrderErrorDetails(
+                            exceptionMessage = WalletLedgerHelper.COD_PAUSED_REASON,
+                            orderId = targetOrderId,
+                            currentStatus = initialRawStatus,
+                            authUid = authUid,
+                            fieldsWritten = emptyMap(),
+                            shortMessage = WalletLedgerHelper.COD_PAUSED_REASON,
+                            checks = checks,
+                            rawServiceType = targetOrd?.serviceType,
+                            rawVehicleType = targetOrd?.vehicleType,
+                            rawFulfillment = targetOrd?.fulfillment,
+                            rawPaymentMethod = targetOrd?.paymentMethod,
+                            rawStatus = targetOrd?.status,
+                            rawCityId = targetOrd?.cityId,
+                            statusHistoryAtType = StatusHistoryHelper.describeAtType(plannedHistoryEntry?.get("at")),
+                            connectionFactsLines = facts
+                        )
+                    )
+                }
+            }
             return
         }
 
@@ -2135,17 +2167,19 @@ class RiderRepository(
         val dispatchSnapshot = _dispatchSettings.value
 
         scope.launch(Dispatchers.IO) {
-            val tokenCheck = ensureValidAuthToken(forceRefresh = false, signOutOnFailure = true)
+            val tokenCheck = ensureValidAuthToken(forceRefresh = true, signOutOnFailure = true)
             if (!tokenCheck.ok) {
                 releaseAcceptLock()
                 _incomingOfferBundle.value = null
                 _incomingOffer.value = null
                 val errMsg = tokenCheck.errorMessage ?: "Authentication token expired. Please sign in again."
+                val targetOrderId = firstOrder?.id ?: bundle.id
+                val facts = collectConnectionFactsSafe(targetOrderId)
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                     onError(
                         AcceptOrderErrorDetails(
                             exceptionMessage = errMsg,
-                            orderId = firstOrder?.id ?: bundle.id,
+                            orderId = targetOrderId,
                             currentStatus = initialRawStatus,
                             authUid = authUid,
                             fieldsWritten = emptyMap(),
@@ -2156,7 +2190,8 @@ class RiderRepository(
                             rawPaymentMethod = firstOrder?.paymentMethod,
                             rawStatus = initialExactStatus,
                             rawCityId = firstOrder?.cityId,
-                            statusHistoryAtType = "Not written (auth token invalid)"
+                            statusHistoryAtType = "Not written (auth token invalid)",
+                            connectionFactsLines = facts
                         )
                     )
                 }
@@ -2192,17 +2227,23 @@ class RiderRepository(
                 ord.id to quote
             }.toMap()
 
-            // Pre-read diagnostic docs OUTSIDE the order transaction so the accept tx reads ONLY orders/{id}
+            // Pre-read diagnostic docs from SERVER OUTSIDE the order transaction so the accept tx reads ONLY orders/{id}
+            var riderPreReadError: String? = null
             val riderSnap: DocumentSnapshot? = try {
-                Tasks.await(db.collection("riders").document(authUid).get())
+                Tasks.await(db.collection("riders").document(authUid).get(Source.SERVER))
             } catch (e: Exception) {
-                android.util.Log.w("ACCEPT", "Pre-read riders/$authUid failed (non-fatal): ${e.message}")
+                val root = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                riderPreReadError = root.message ?: root::class.java.simpleName
+                android.util.Log.w("ACCEPT", "Server pre-read riders/$authUid failed: $riderPreReadError")
                 null
             }
+            var userPreReadError: String? = null
             val userSnap: DocumentSnapshot? = try {
-                Tasks.await(db.collection("users").document(authUid).get())
+                Tasks.await(db.collection("users").document(authUid).get(Source.SERVER))
             } catch (e: Exception) {
-                android.util.Log.w("ACCEPT", "Pre-read users/$authUid failed (non-fatal): ${e.message}")
+                val root = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                userPreReadError = root.message ?: root::class.java.simpleName
+                android.util.Log.w("ACCEPT", "Server pre-read users/$authUid failed: $userPreReadError")
                 null
             }
             val riderFallbackCityId = OrderDocumentParser.safeStringOrNull(riderSnap?.get("cityId"))
@@ -2212,27 +2253,24 @@ class RiderRepository(
             val citySnaps = mutableMapOf<String, DocumentSnapshot>()
             preReadCityIds.forEach { cid ->
                 try {
-                    citySnaps[cid] = Tasks.await(db.collection("cities").document(cid).get())
+                    citySnaps[cid] = Tasks.await(db.collection("cities").document(cid).get(Source.SERVER))
                 } catch (e: Exception) {
-                    android.util.Log.w("ACCEPT", "Pre-read cities/$cid failed (non-fatal): ${e.message}")
+                    val root = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                    android.util.Log.w("ACCEPT", "Server pre-read cities/$cid failed: ${root.message}")
                 }
             }
 
-            val riderDocExists = riderSnap?.exists() == true
+            val riderDocExists = riderSnap != null && riderSnap.exists()
             val hasRiderStatusKey = riderDocExists && riderSnap!!.contains("status")
             val rawRiderStatusObj = if (riderDocExists) riderSnap!!.get("status") else null
-            val riderStatusValidForRules = if (riderSnap != null) {
-                riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
-            } else {
-                currentRider.status.trim().equals("active", ignoreCase = true)
-            }
+            val riderStatusValidForRules = riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
             val riderStatusRawDesc = when {
-                riderSnap == null -> "cached('${currentRider.status}')"
+                riderPreReadError != null -> "SERVER READ FAILED ($riderPreReadError)"
+                riderSnap == null -> "SERVER READ FAILED (null)"
                 !riderDocExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawRiderStatusObj, hasRiderStatusKey)
             }
             val liveRiderStatus = when {
-                riderSnap == null -> currentRider.status.trim()
                 !riderDocExists -> ""
                 !hasRiderStatusKey -> "active"
                 rawRiderStatusObj is String -> rawRiderStatusObj.trim()
@@ -2241,25 +2279,18 @@ class RiderRepository(
 
             val hasAllowedKey = riderDocExists && riderSnap!!.contains("allowedServices")
             val rawAllowedObj = if (riderDocExists) riderSnap!!.get("allowedServices") else null
-            val riderAllowedServicesValidForRules = if (riderSnap != null) {
-                riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
-            } else true
+            val riderAllowedServicesValidForRules = riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
             val riderAllowedServicesRawDesc = when {
-                riderSnap == null -> "cached(${currentRider.effectiveAllowedServices.joinToString(",")})"
+                riderPreReadError != null -> "SERVER READ FAILED ($riderPreReadError)"
+                riderSnap == null -> "SERVER READ FAILED (null)"
                 !riderDocExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawAllowedObj, hasAllowedKey)
             }
-            val riderAllowedServicesEmptyMeansAll = if (riderSnap != null) {
-                riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
-            } else {
-                currentRider.allowedServices.isEmpty()
-            }
+            val riderAllowedServicesEmptyMeansAll = riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
             val liveAllowedServices: List<String> = when {
-                riderSnap == null -> currentRider.effectiveAllowedServices
-                !riderDocExists -> emptyList()
-                !hasAllowedKey -> emptyList()
+                !riderDocExists || !hasAllowedKey -> emptyList()
                 rawAllowedObj is List<*> -> rawAllowedObj.map { it?.toString().orEmpty() }
-                else -> OrderStepConstants.parseRiderServiceAccess(riderSnap.data).allowedServices
+                else -> OrderStepConstants.parseRiderServiceAccess(riderSnap?.data).allowedServices
             }
             val observedAllowedServicesDesc = if (rawAllowedObj is List<*>) {
                 "List[${rawAllowedObj.joinToString(", ") { AcceptOrderRules.describeRawFirestoreValue(it) }}]"
@@ -2267,44 +2298,43 @@ class RiderRepository(
                 riderAllowedServicesRawDesc
             }
 
-            val liveTopLevelVehicleType = if (riderSnap != null) {
-                OrderDocumentParser.safeStringOrNull(riderSnap.get("vehicleType"))?.trim().orEmpty()
+            val liveTopLevelVehicleType = if (riderDocExists) {
+                OrderDocumentParser.safeStringOrNull(riderSnap!!.get("vehicleType"))?.trim().orEmpty()
             } else {
                 currentRider.vehicle.type.trim()
             }
-            val liveFallbackVehicleType = if (riderSnap != null) {
-                ((riderSnap.get("vehicle") as? Map<*, *>)?.get("type")?.toString())?.trim().orEmpty()
+            val liveFallbackVehicleType = if (riderDocExists) {
+                ((riderSnap!!.get("vehicle") as? Map<*, *>)?.get("type")?.toString())?.trim().orEmpty()
             } else {
                 currentRider.vehicle.type.trim()
             }
 
-            val userDocExists = userSnap?.exists() == true
+            val userDocExists = userSnap != null && userSnap.exists()
             val hasUserRoleKey = userDocExists && userSnap!!.contains("role")
             val rawUserRoleObj = if (userDocExists) userSnap!!.get("role") else null
-            val userRoleValidForRules = if (userSnap != null) {
-                userDocExists && hasUserRoleKey && rawUserRoleObj is String
-            } else true
+            val userRoleValidForRules = userDocExists && hasUserRoleKey && rawUserRoleObj is String
             val userRoleRawDesc = when {
-                userSnap == null -> "(pre-read unavailable)"
+                userPreReadError != null -> "SERVER READ FAILED ($userPreReadError)"
+                userSnap == null -> "SERVER READ FAILED (null)"
                 !userDocExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawUserRoleObj, hasUserRoleKey)
             }
-            val liveUserRole = if (userSnap != null) (rawUserRoleObj as? String) else "rider"
+            val liveUserRole = if (userDocExists) (rawUserRoleObj as? String) else null
 
             val hasWalletKey = userDocExists && userSnap!!.contains("walletBalance")
             val rawWalletObj = if (userDocExists) userSnap!!.get("walletBalance") else null
-            val walletBalanceValidNumberForRules = if (userSnap != null) {
-                !userDocExists || !hasWalletKey || rawWalletObj is Number
-            } else true
+            val walletBalanceValidNumberForRules = userDocExists && (!hasWalletKey || rawWalletObj is Number)
             val walletBalanceRawDesc = when {
-                userSnap == null -> "(cached ${effectiveWalletBalance()})"
+                userPreReadError != null -> "SERVER READ FAILED ($userPreReadError)"
+                userSnap == null -> "SERVER READ FAILED (null)"
                 !userDocExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
             }
-            val liveUserWalletBalance = when {
-                userSnap == null -> effectiveWalletBalance()
-                userDocExists -> OrderDocumentParser.safeDouble(rawWalletObj)
-                else -> null
+            // Firestore rules check myDoc().get('walletBalance', 0) >= 0 on users/{authUid}, never linkedCustomerUid
+            val liveUserWalletBalance = if (userDocExists) {
+                OrderDocumentParser.safeDouble(rawWalletObj)
+            } else {
+                null
             }
 
             var writeMap: Map<String, Any?> = emptyMap()
@@ -2345,7 +2375,7 @@ class RiderRepository(
                 var alreadyAssignedByTx = false
                 var acceptedOrderForUi = order
 
-                try {
+                val executeSingleOrderAcceptTx: () -> Unit = {
                     Tasks.await(
                         db.runTransaction { tx ->
                             // Strict 1-doc transaction: read ONLY orders/{id}
@@ -2521,10 +2551,10 @@ class RiderRepository(
                                 statusHistoryAtValue = plannedHistoryEntry["at"],
                                 orderRiderIdIsNull = riderIdIsNull,
                                 userRole = liveUserRole,
-                                userDocExists = if (userSnap != null) userDocExists else true,
+                                userDocExists = userDocExists,
                                 userRoleValidForRules = userRoleValidForRules,
                                 userRoleRawDesc = userRoleRawDesc,
-                                riderDocExists = if (riderSnap != null) riderDocExists else true,
+                                riderDocExists = riderDocExists,
                                 riderStatusValidForRules = riderStatusValidForRules,
                                 riderStatusRawDesc = riderStatusRawDesc,
                                 riderAllowedServicesValidForRules = riderAllowedServicesValidForRules,
@@ -2629,7 +2659,7 @@ class RiderRepository(
                                 batchId = batchId,
                                 batchIndex = rank,
                                 feeEstimate = feeEstimate,
-                                riderQuoteMap = computedQuote?.toFirestoreMap(useServerTimestamp = true),
+                                riderQuoteMap = computedQuote?.toFirestoreMap(useServerTimestamp = false),
                                 statusHistoryValue = FieldValue.arrayUnion(historyEntry),
                                 updatedAtValue = FieldValue.serverTimestamp()
                             )
@@ -2659,7 +2689,41 @@ class RiderRepository(
                             null
                         }
                     )
+                }
 
+                var attemptException: Exception? = null
+                for (attempt in 1..2) {
+                    orderWriteAttempted = false
+                    alreadyAssignedByTx = false
+                    try {
+                        executeSingleOrderAcceptTx()
+                        attemptException = null
+                        break
+                    } catch (e: Exception) {
+                        val rootEx = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                        attemptException = rootEx
+                        val isPermDenied = (rootEx as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            (rootEx.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true)
+                        if (attempt == 1 && orderWriteAttempted && isPermDenied) {
+                            android.util.Log.w(
+                                "ACCEPT",
+                                "WRITE DENIED (attempt 1) on $orderPath; forcing getIdToken(true) and retrying once: ${rootEx.message}"
+                            )
+                            val refreshRes = ensureValidAuthToken(forceRefresh = true, signOutOnFailure = false)
+                            if (!refreshRes.ok) {
+                                android.util.Log.e(
+                                    "ACCEPT",
+                                    "Token refresh before retry failed for uid=$authUid: ${refreshRes.errorMessage}"
+                                )
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+
+                if (attemptException == null) {
                     if (orderWriteAttempted && !alreadyAssignedByTx) {
                         val rec = AcceptWriteRecord(
                             path = orderPath,
@@ -2675,8 +2739,8 @@ class RiderRepository(
                         )
                     }
                     acceptedOrderOutputs.add(idx to acceptedOrderForUi)
-                } catch (e: Exception) {
-                    val rootEx = ((e as? java.util.concurrent.ExecutionException)?.cause as? Exception) ?: e
+                } else {
+                    val rootEx = attemptException
                     if (orderWriteAttempted) {
                         val errMsg = rootEx.message ?: rootEx.localizedMessage ?: "Permission denied"
                         val rec = AcceptWriteRecord(
@@ -2692,6 +2756,14 @@ class RiderRepository(
                             "ACCEPT",
                             "WRITE DENIED: op=update path=$orderPath fields=[${orderWriteFields.joinToString(", ")}] error=$errMsg",
                             rootEx
+                        )
+                        android.util.Log.e(
+                            "ACCEPT",
+                            "ACCEPT_DIAGNOSTICS: uid=$authUid app=${db.app.name}/${db.app.options.projectId} " +
+                                "users/$authUid.role=$lastObservedUserRole users/$authUid.wallet=$lastObservedWalletBalance " +
+                                "riders/$authUid.status=$riderStatusRawDesc riders/$authUid.allowed=$lastObservedRiderAllowedServices " +
+                                "order.riderId=$lastObservedOrderRiderId order.status=$lastObservedRawStatus " +
+                                "order.serviceType=$lastObservedRawServiceType order.cityId=$lastObservedRawCityId"
                         )
                     }
                     failureException = rootEx
@@ -2793,7 +2865,7 @@ class RiderRepository(
                             excludeRiderIds = targetOrd.excludeRiderIds,
                             onHold = targetOrd.onHold,
                             isCashOrder = WalletLedgerHelper.isCodOrder(targetOrd),
-                            userWalletBalance = effectiveWalletBalance(),
+                            userWalletBalance = _userWalletBalance.value ?: effectiveWalletBalance(),
                             orderRiderId = targetOrd.riderId.orEmpty(),
                             orderFulfillment = targetOrd.fulfillment,
                             orderPaymentMethod = targetOrd.paymentMethod,
@@ -2804,6 +2876,7 @@ class RiderRepository(
                     } else emptyList()
                 }
                 val shortMsg = AcceptOrderRules.buildShortFailureMessage(finalChecks, msg)
+                val connectionFacts = collectConnectionFactsSafe(lastObservedOrderId)
                 val errorDetails = AcceptOrderErrorDetails(
                     exceptionMessage = msg,
                     orderId = lastObservedOrderId,
@@ -2827,7 +2900,8 @@ class RiderRepository(
                     rawCityServices = lastObservedCityServices,
                     rawOrderRiderId = lastObservedOrderRiderId,
                     rawExistingStatusHistory = lastObservedExistingHistory,
-                    writesInAccept = writesInAccept.toList()
+                    writesInAccept = writesInAccept.toList(),
+                    connectionFactsLines = connectionFacts
                 )
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                     onError(errorDetails)
@@ -2859,17 +2933,24 @@ class RiderRepository(
             acceptOfferBundle(singleBundle, onSuccess, onError)
             return
         }
-        onError(
-            AcceptOrderErrorDetails(
-                exceptionMessage = "Offer is no longer available",
-                orderId = orderId,
-                currentStatus = "expired",
-                authUid = auth.currentUser?.uid ?: "",
-                fieldsWritten = emptyMap(),
-                rawStatus = "expired",
-                statusHistoryAtType = "Not written (offer expired)"
-            )
-        )
+        val currentUid = auth.currentUser?.uid ?: ""
+        scope.launch(Dispatchers.IO) {
+            val facts = collectConnectionFactsSafe(orderId)
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onError(
+                    AcceptOrderErrorDetails(
+                        exceptionMessage = "Offer is no longer available",
+                        orderId = orderId,
+                        currentStatus = "expired",
+                        authUid = currentUid,
+                        fieldsWritten = emptyMap(),
+                        rawStatus = "expired",
+                        statusHistoryAtType = "Not written (offer expired)",
+                        connectionFactsLines = facts
+                    )
+                )
+            }
+        }
     }
 
     fun declineOfferBundle(bundle: OfferBundle, userPrefs: UserPreferencesRepository) {
@@ -2898,6 +2979,7 @@ class RiderRepository(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
+        val authUid = auth.currentUser?.uid ?: run { onError("Not logged in"); return }
         val orderRef = db.collection("orders").document(order.id)
         val updates = mutableMapOf<String, Any>(
             "updatedAt" to FieldValue.serverTimestamp()
@@ -3132,7 +3214,7 @@ class RiderRepository(
             updates["codCollected"] = codAmountToWrite
 
             val cityId = order.cityId.ifEmpty { _rider.value?.cityId ?: "puerto_princesa" }
-            val uid = activeSessionUid ?: auth.currentUser?.uid ?: _rider.value?.uid ?: ""
+            val uid = authUid
 
             val existingQuote = order.riderQuote
             val schema2Rates = resolveRatesForOrderOrFetch(order)
@@ -3151,7 +3233,7 @@ class RiderRepository(
                         legacyPaySettings = _riderPaySettings.value,
                         legacySpecialRadiusExtra = _dispatchSettings.value.specialRadiusRiderExtra
                     )
-                    updates["riderQuote"] = finalQuote.toFirestoreMap(useServerTimestamp = true)
+                    updates["riderQuote"] = finalQuote.toFirestoreMap(useServerTimestamp = false)
                     updates["riderEarning"] = mapOf(
                         "bookingFee" to finalQuote.deliveryFee,
                         "pickupFee" to finalQuote.pickupFee,
@@ -3278,7 +3360,7 @@ class RiderRepository(
                         isBatch = isBatch
                     )
                     resolvedQuoteForLedger = computedQuote
-                    updates["riderQuote"] = computedQuote.toFirestoreMap(useServerTimestamp = true)
+                    updates["riderQuote"] = computedQuote.toFirestoreMap(useServerTimestamp = false)
                     mapOf(
                         "bookingFee" to computedQuote.deliveryFee,
                         "pickupFee" to computedQuote.pickupFee,
@@ -3485,7 +3567,7 @@ class RiderRepository(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val authUid = auth.currentUser?.uid ?: _rider.value?.uid ?: ""
+        val authUid = auth.currentUser?.uid ?: ""
         if (authUid.isBlank()) {
             onError("Not logged in")
             return
@@ -3600,7 +3682,7 @@ class RiderRepository(
     }
 
     private fun recalculateAndPersistBatchPositions(orderedBatch: List<Order>) {
-        if (orderedBatch.isEmpty()) return
+        if (auth.currentUser == null || orderedBatch.isEmpty()) return
         val loc = RiderLocationTracker.currentLocation.value
         val commissionSnap = _commissionSettings.value
         val legacySnap = _riderPaySettings.value
@@ -3639,7 +3721,7 @@ class RiderRepository(
                     mapOf(
                         "batchIndex" to quote.batchIndex,
                         "riderFeeEstimate" to quote.net,
-                        "riderQuote" to quote.toFirestoreMap(useServerTimestamp = true),
+                        "riderQuote" to quote.toFirestoreMap(useServerTimestamp = false),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -3669,7 +3751,7 @@ class RiderRepository(
         outcome: String,
         onWriteComplete: ((AcceptWriteRecord) -> Unit)? = null
     ) {
-        val uid = auth.currentUser?.uid ?: _rider.value?.uid ?: return
+        val uid = auth.currentUser?.uid ?: return
         val path = "riders/$uid/offerLog/$orderId"
         val docRef = db.collection("riders").document(uid).collection("offerLog").document(orderId)
         val cachedMeta = displayedOfferMetaCache.remove(orderId)
@@ -3742,7 +3824,7 @@ class RiderRepository(
     }
 
     fun setOfferFinalOutcome(orderId: String, finalOutcome: String) {
-        val uid = auth.currentUser?.uid ?: _rider.value?.uid ?: return
+        val uid = auth.currentUser?.uid ?: return
         val path = "riders/$uid/offerLog/$orderId"
         val docRef = db.collection("riders").document(uid).collection("offerLog").document(orderId)
         val updates = OfferLogRules.buildFinalOutcomeUpdatePayload(
@@ -3942,6 +4024,7 @@ class RiderRepository(
 
     // SUPPORT TICKET OPERATIONS
     fun selectTicket(ticketId: String) {
+        if (auth.currentUser == null) return
         val ticket = _supportTickets.value.firstOrNull { it.id == ticketId }
         _activeTicket.value = ticket
         listenToTicketMessages(ticketId)
@@ -3950,6 +4033,7 @@ class RiderRepository(
     }
 
     fun listenToTicketMessages(ticketId: String) {
+        if (auth.currentUser == null) return
         activeTicketMessagesListener?.remove()
         activeTicketMessagesListener = db.collection("supportTickets")
             .document(ticketId)
@@ -3989,7 +4073,7 @@ class RiderRepository(
         onError: (String) -> Unit
     ) {
         val currentRider = _rider.value
-        val uid = currentRider?.uid ?: auth.currentUser?.uid
+        val uid = auth.currentUser?.uid
         if (uid == null) {
             onError("User is not signed in.")
             return
@@ -4076,7 +4160,7 @@ class RiderRepository(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val uid = _rider.value?.uid ?: auth.currentUser?.uid ?: run {
+        val uid = auth.currentUser?.uid ?: run {
             onError("User not signed in")
             return
         }
@@ -4177,8 +4261,7 @@ class RiderRepository(
      * Runs at most once every 30 minutes, in the background, and ignores any errors silently.
      */
     fun cleanupExpiredChats(force: Boolean = false) {
-        val currentRider = _rider.value
-        val uid = currentRider?.uid ?: auth.currentUser?.uid ?: return
+        val uid = auth.currentUser?.uid ?: return
 
         val now = System.currentTimeMillis()
         synchronized(this) {
@@ -4254,6 +4337,7 @@ class RiderRepository(
     }
 
     fun openOrderChat(chatId: String) {
+        if (auth.currentUser == null) return
         currentChatId = chatId
         activeOrderChatMessagesListener?.remove()
 
@@ -4283,7 +4367,7 @@ class RiderRepository(
     }
 
     fun markChatRead(chatId: String) {
-        if (chatId.isBlank()) return
+        if (chatId.isBlank() || auth.currentUser == null) return
         db.collection("orderChats").document(chatId)
             .update("partnerReadAt", FieldValue.serverTimestamp())
             .addOnFailureListener { /* silently ignore if doc not yet created */ }
@@ -4296,11 +4380,14 @@ class RiderRepository(
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val riderUid = auth.currentUser?.uid ?: run {
+            onError("User is not signed in")
+            return
+        }
         val currentRider = _rider.value ?: run {
             onError("Rider profile not loaded")
             return
         }
-        val riderUid = currentRider.uid
         val chatId = "${order.id}_rider_${riderUid}"
         val threadRef = db.collection("orderChats").document(chatId)
         val messageRef = threadRef.collection("chatMessages").document()
@@ -4598,6 +4685,7 @@ class RiderRepository(
     private val inFlightMerchantFetches = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun fetchMerchantInfo(merchantId: String) {
+        if (auth.currentUser == null) return
         val cached = merchantCache[merchantId]
         if (cached != null) {
             applyMerchantInfo(merchantId, cached)
@@ -4887,9 +4975,9 @@ class RiderRepository(
     }
 
     fun checkAndCreateClaimsForEndedQuests() {
+        val uid = auth.currentUser?.uid ?: return
         val currentRider = _rider.value ?: return
-        val uid = currentRider.uid
-        if (uid.isBlank()) return
+        if (uid.isBlank() || currentRider.uid != uid) return
 
         val now = System.currentTimeMillis()
         val allQuests = _quests.value
@@ -5046,7 +5134,7 @@ class RiderRepository(
     // ==================== ADMIN-POSTED SESSION SCHEDULE ====================
 
     fun loadScheduleSessions(forceRefresh: Boolean = false) {
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: _rider.value?.uid ?: return
+        val uid = auth.currentUser?.uid ?: return
         if (uid.isBlank()) return
 
         if (forceRefresh) {
@@ -5184,7 +5272,7 @@ class RiderRepository(
         onError: (String) -> Unit
     ) {
         val currentRider = _rider.value
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: currentRider?.uid
+        val uid = auth.currentUser?.uid
         if (uid.isNullOrBlank()) {
             onError("Rider session is not authenticated")
             return
@@ -5234,7 +5322,7 @@ class RiderRepository(
         onError: (String) -> Unit
     ) {
         val currentRider = _rider.value
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: currentRider?.uid
+        val uid = auth.currentUser?.uid
         if (uid.isNullOrBlank()) {
             onError("Rider session is not authenticated")
             return
@@ -5626,6 +5714,10 @@ class RiderRepository(
         entry: PendingCodLedgerEntry,
         onAttemptComplete: (Boolean) -> Unit = {}
     ) {
+        if (auth.currentUser?.uid != entry.riderId) {
+            onAttemptComplete(false)
+            return
+        }
         val codDocId = WalletLedgerHelper.codCollectedDocId(entry.orderId)
         val codDocRef = db.collection("walletTransactions").document(codDocId)
         val userRef = db.collection("users").document(entry.riderId)
@@ -5705,7 +5797,7 @@ class RiderRepository(
     }
 
     fun refreshWallet(onComplete: () -> Unit = {}) {
-        val uid = activeSessionUid ?: auth.currentUser?.uid ?: _rider.value?.uid
+        val uid = auth.currentUser?.uid
         if (uid.isNullOrBlank()) {
             onComplete()
             return

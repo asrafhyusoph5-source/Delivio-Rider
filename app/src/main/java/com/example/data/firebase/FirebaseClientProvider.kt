@@ -20,12 +20,7 @@ object FirebaseClientProvider {
     fun getFirestore(context: Context): FirebaseFirestore {
         val appCtx = context.applicationContext ?: context
         val app = getDefaultApp(appCtx)
-        val configuredDbId = readConfiguredDatabaseId(appCtx)
-        return if (configuredDbId.isEmpty() || configuredDbId == EXPECTED_DATABASE_ID) {
-            FirebaseFirestore.getInstance(app)
-        } else {
-            FirebaseFirestore.getInstance(app, configuredDbId)
-        }
+        return FirebaseFirestore.getInstance(app)
     }
 
     fun getAuth(context: Context): FirebaseAuth {

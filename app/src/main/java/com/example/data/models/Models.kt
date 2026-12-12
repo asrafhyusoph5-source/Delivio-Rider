@@ -2202,7 +2202,8 @@ data class AcceptOrderErrorDetails(
     val rawCityServices: String? = null,
     val rawOrderRiderId: String? = null,
     val rawExistingStatusHistory: String? = null,
-    val writesInAccept: List<AcceptWriteRecord> = emptyList()
+    val writesInAccept: List<AcceptWriteRecord> = emptyList(),
+    val connectionFactsLines: List<String> = emptyList()
 )
 
 data class OfferLogEntry(
