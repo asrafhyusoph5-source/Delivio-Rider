@@ -246,6 +246,33 @@ class RiderRepository(
         )
     }
 
+    fun runAcceptBisect(manualOrderId: String? = null): com.example.data.firebase.AcceptBisectReport {
+        val candidateOrder = _incomingOfferBundle.value?.orders?.firstOrNull()
+            ?: _incomingOffer.value
+            ?: _candidateOrders.value.firstOrNull { ord ->
+                ord.riderId.isNullOrBlank() && ord.status in AcceptOrderRules.EXACT_ACCEPTABLE_STATUSES
+            }
+        return com.example.data.firebase.AcceptBisectRunner.run(
+            repoAuth = auth,
+            repoDb = db,
+            currentRider = _rider.value,
+            candidateOrder = candidateOrder,
+            manualOrderId = manualOrderId
+        )
+    }
+
+    fun releaseTestOrder(manualOrderId: String? = null): com.example.data.firebase.TestOrderReleaseResult {
+        val fallbackOrder = _incomingOfferBundle.value?.orders?.firstOrNull()
+            ?: _incomingOffer.value
+            ?: _activeOrders.value.firstOrNull()
+        return com.example.data.firebase.AcceptBisectRunner.releaseTestOrder(
+            repoAuth = auth,
+            repoDb = db,
+            manualOrderId = manualOrderId,
+            fallbackOrder = fallbackOrder
+        )
+    }
+
     private fun collectConnectionFactsSafe(orderId: String?): List<String> {
         return try {
             runConnectionSelfTest(manualOrderId = orderId?.takeIf { it.isNotBlank() }).toConnectionFactsLines()
@@ -2260,35 +2287,59 @@ class RiderRepository(
                 }
             }
 
-            val riderDocExists = riderSnap != null && riderSnap.exists()
-            val hasRiderStatusKey = riderDocExists && riderSnap!!.contains("status")
-            val rawRiderStatusObj = if (riderDocExists) riderSnap!!.get("status") else null
-            val riderStatusValidForRules = riderDocExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
+            val riderPreReadSucceeded = riderPreReadError == null && riderSnap != null
+            val riderServerExists = riderPreReadSucceeded && riderSnap!!.exists()
+            val riderDocExists = if (riderPreReadSucceeded) {
+                riderServerExists
+            } else {
+                android.util.Log.w(
+                    "ACCEPT",
+                    "External pre-read riders/$authUid unavailable ($riderPreReadError); falling back to cached rider profile without blocking accept"
+                )
+                true
+            }
+            val hasRiderStatusKey = riderServerExists && riderSnap!!.contains("status")
+            val rawRiderStatusObj = if (riderServerExists) riderSnap!!.get("status") else null
+            val riderStatusValidForRules = if (riderPreReadSucceeded) {
+                riderServerExists && (!hasRiderStatusKey || rawRiderStatusObj is String)
+            } else {
+                true
+            }
             val riderStatusRawDesc = when {
-                riderPreReadError != null -> "SERVER READ FAILED ($riderPreReadError)"
-                riderSnap == null -> "SERVER READ FAILED (null)"
-                !riderDocExists -> "(missing doc)"
+                riderPreReadError != null -> "PRE-READ FAILED ($riderPreReadError); cached='${currentRider.status}'"
+                riderSnap == null -> "PRE-READ FAILED (null); cached='${currentRider.status}'"
+                !riderServerExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawRiderStatusObj, hasRiderStatusKey)
             }
             val liveRiderStatus = when {
-                !riderDocExists -> ""
+                !riderPreReadSucceeded -> currentRider.status.ifBlank { "active" }
+                !riderServerExists -> ""
                 !hasRiderStatusKey -> "active"
                 rawRiderStatusObj is String -> rawRiderStatusObj.trim()
                 else -> rawRiderStatusObj?.toString()?.trim().orEmpty()
             }
 
-            val hasAllowedKey = riderDocExists && riderSnap!!.contains("allowedServices")
-            val rawAllowedObj = if (riderDocExists) riderSnap!!.get("allowedServices") else null
-            val riderAllowedServicesValidForRules = riderDocExists && (!hasAllowedKey || rawAllowedObj is List<*>)
+            val hasAllowedKey = riderServerExists && riderSnap!!.contains("allowedServices")
+            val rawAllowedObj = if (riderServerExists) riderSnap!!.get("allowedServices") else null
+            val riderAllowedServicesValidForRules = if (riderPreReadSucceeded) {
+                riderServerExists && (!hasAllowedKey || rawAllowedObj is List<*>)
+            } else {
+                true
+            }
             val riderAllowedServicesRawDesc = when {
-                riderPreReadError != null -> "SERVER READ FAILED ($riderPreReadError)"
-                riderSnap == null -> "SERVER READ FAILED (null)"
-                !riderDocExists -> "(missing doc)"
+                riderPreReadError != null -> "PRE-READ FAILED ($riderPreReadError); cached=${currentRider.allowedServices}"
+                riderSnap == null -> "PRE-READ FAILED (null); cached=${currentRider.allowedServices}"
+                !riderServerExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawAllowedObj, hasAllowedKey)
             }
-            val riderAllowedServicesEmptyMeansAll = riderDocExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
+            val riderAllowedServicesEmptyMeansAll = if (riderPreReadSucceeded) {
+                riderServerExists && (!hasAllowedKey || (rawAllowedObj is List<*> && rawAllowedObj.isEmpty()))
+            } else {
+                currentRider.allowedServices.isEmpty()
+            }
             val liveAllowedServices: List<String> = when {
-                !riderDocExists || !hasAllowedKey -> emptyList()
+                !riderPreReadSucceeded -> currentRider.allowedServices
+                !riderServerExists || !hasAllowedKey -> emptyList()
                 rawAllowedObj is List<*> -> rawAllowedObj.map { it?.toString().orEmpty() }
                 else -> OrderStepConstants.parseRiderServiceAccess(riderSnap?.data).allowedServices
             }
@@ -2298,43 +2349,65 @@ class RiderRepository(
                 riderAllowedServicesRawDesc
             }
 
-            val liveTopLevelVehicleType = if (riderDocExists) {
+            val liveTopLevelVehicleType = if (riderServerExists) {
                 OrderDocumentParser.safeStringOrNull(riderSnap!!.get("vehicleType"))?.trim().orEmpty()
             } else {
                 currentRider.vehicle.type.trim()
             }
-            val liveFallbackVehicleType = if (riderDocExists) {
+            val liveFallbackVehicleType = if (riderServerExists) {
                 ((riderSnap!!.get("vehicle") as? Map<*, *>)?.get("type")?.toString())?.trim().orEmpty()
             } else {
                 currentRider.vehicle.type.trim()
             }
 
-            val userDocExists = userSnap != null && userSnap.exists()
-            val hasUserRoleKey = userDocExists && userSnap!!.contains("role")
-            val rawUserRoleObj = if (userDocExists) userSnap!!.get("role") else null
-            val userRoleValidForRules = userDocExists && hasUserRoleKey && rawUserRoleObj is String
+            val userPreReadSucceeded = userPreReadError == null && userSnap != null
+            val userServerExists = userPreReadSucceeded && userSnap!!.exists()
+            val userDocExists = if (userPreReadSucceeded) {
+                userServerExists
+            } else {
+                android.util.Log.w(
+                    "ACCEPT",
+                    "External pre-read users/$authUid unavailable ($userPreReadError); falling back to cached wallet state without blocking accept"
+                )
+                true
+            }
+            val hasUserRoleKey = userServerExists && userSnap!!.contains("role")
+            val rawUserRoleObj = if (userServerExists) userSnap!!.get("role") else null
+            val userRoleValidForRules = if (userPreReadSucceeded) {
+                userServerExists && hasUserRoleKey && rawUserRoleObj is String
+            } else {
+                true
+            }
             val userRoleRawDesc = when {
-                userPreReadError != null -> "SERVER READ FAILED ($userPreReadError)"
-                userSnap == null -> "SERVER READ FAILED (null)"
-                !userDocExists -> "(missing doc)"
+                userPreReadError != null -> "PRE-READ FAILED ($userPreReadError); fallback='rider'"
+                userSnap == null -> "PRE-READ FAILED (null); fallback='rider'"
+                !userServerExists -> "(missing doc)"
                 else -> AcceptOrderRules.describeRawFirestoreValue(rawUserRoleObj, hasUserRoleKey)
             }
-            val liveUserRole = if (userDocExists) (rawUserRoleObj as? String) else null
+            val liveUserRole = when {
+                !userPreReadSucceeded -> "rider"
+                userServerExists -> (rawUserRoleObj as? String)
+                else -> null
+            }
 
-            val hasWalletKey = userDocExists && userSnap!!.contains("walletBalance")
-            val rawWalletObj = if (userDocExists) userSnap!!.get("walletBalance") else null
-            val walletBalanceValidNumberForRules = userDocExists && (!hasWalletKey || rawWalletObj is Number)
-            val walletBalanceRawDesc = when {
-                userPreReadError != null -> "SERVER READ FAILED ($userPreReadError)"
-                userSnap == null -> "SERVER READ FAILED (null)"
-                !userDocExists -> "(missing doc)"
-                else -> AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
+            val hasWalletKey = userServerExists && userSnap!!.contains("walletBalance")
+            val rawWalletObj = if (userServerExists) userSnap!!.get("walletBalance") else null
+            val walletBalanceValidNumberForRules = if (userPreReadSucceeded) {
+                userServerExists && (!hasWalletKey || rawWalletObj is Number)
+            } else {
+                true
             }
             // Firestore rules check myDoc().get('walletBalance', 0) >= 0 on users/{authUid}, never linkedCustomerUid
-            val liveUserWalletBalance = if (userDocExists) {
-                OrderDocumentParser.safeDouble(rawWalletObj)
-            } else {
-                null
+            val liveUserWalletBalance = when {
+                !userPreReadSucceeded -> _userWalletBalance.value ?: effectiveWalletBalance()
+                userServerExists -> OrderDocumentParser.safeDouble(rawWalletObj)
+                else -> null
+            }
+            val walletBalanceRawDesc = when {
+                userPreReadError != null -> "PRE-READ FAILED ($userPreReadError); cached=$liveUserWalletBalance"
+                userSnap == null -> "PRE-READ FAILED (null); cached=$liveUserWalletBalance"
+                !userServerExists -> "(missing doc)"
+                else -> AcceptOrderRules.describeRawFirestoreValue(rawWalletObj, hasWalletKey)
             }
 
             var writeMap: Map<String, Any?> = emptyMap()

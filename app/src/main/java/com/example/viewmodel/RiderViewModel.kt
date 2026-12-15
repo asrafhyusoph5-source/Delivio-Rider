@@ -360,6 +360,65 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _acceptBisectReport = MutableStateFlow<com.example.data.firebase.AcceptBisectReport?>(null)
+    val acceptBisectReport: StateFlow<com.example.data.firebase.AcceptBisectReport?> = _acceptBisectReport.asStateFlow()
+
+    private val _isAcceptBisectRunning = MutableStateFlow(false)
+    val isAcceptBisectRunning: StateFlow<Boolean> = _isAcceptBisectRunning.asStateFlow()
+
+    private val _isReleasingTestOrder = MutableStateFlow(false)
+    val isReleasingTestOrder: StateFlow<Boolean> = _isReleasingTestOrder.asStateFlow()
+
+    private val _releaseTestOrderMessage = MutableStateFlow<String?>(null)
+    val releaseTestOrderMessage: StateFlow<String?> = _releaseTestOrderMessage.asStateFlow()
+
+    fun runAcceptBisect(manualOrderId: String? = null) {
+        if (_isAcceptBisectRunning.value || _isReleasingTestOrder.value) return
+        _isAcceptBisectRunning.value = true
+        _releaseTestOrderMessage.value = null
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val report = try {
+                riderRepository.runAcceptBisect(manualOrderId)
+            } catch (t: Throwable) {
+                val err = t.localizedMessage ?: t.javaClass.simpleName
+                val errStep = com.example.data.firebase.BisectStepResult(
+                    stepNumber = 1,
+                    category = "READ_PATH",
+                    title = "Bisect execution",
+                    pathOrQuery = "bisect/runner",
+                    status = com.example.data.firebase.BisectStepStatus.DENIED,
+                    errorMessage = err
+                )
+                com.example.data.firebase.AcceptBisectReport(
+                    authUid = auth.currentUser?.uid,
+                    orderDiscoveryNote = "Bisect failed: $err",
+                    readPaths = listOf(errStep),
+                    firstDeniedStep = errStep
+                )
+            }
+            _acceptBisectReport.value = report
+            _isAcceptBisectRunning.value = false
+        }
+    }
+
+    fun releaseTestOrder(manualOrderId: String? = null) {
+        if (_isReleasingTestOrder.value || _isAcceptBisectRunning.value) return
+        _isReleasingTestOrder.value = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val res = try {
+                riderRepository.releaseTestOrder(manualOrderId)
+            } catch (t: Throwable) {
+                com.example.data.firebase.TestOrderReleaseResult(
+                    success = false,
+                    orderId = manualOrderId.orEmpty(),
+                    message = "Release failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                )
+            }
+            _releaseTestOrderMessage.value = res.message
+            _isReleasingTestOrder.value = false
+        }
+    }
+
     // Notifications & Inbox
     val notifications: StateFlow<List<MessageNotification>> = inboxMessages
     val unreadNotificationCount: StateFlow<Int> = inboxMessages.map { list ->
