@@ -571,8 +571,9 @@ object AcceptOrderRules {
     )
 
     private val GENERAL_ACCEPTABLE_STATUSES = setOf(
-        "placed order",
-        "placed_order",
+        "ready"
+    )
+    private val PRIORITY_MERCHANT_ACCEPTABLE_STATUSES = setOf(
         "preparing",
         "ready"
     )
@@ -597,6 +598,39 @@ object AcceptOrderRules {
         "ready",
         "searching"
     )
+
+    fun normalizeDeliveryOption(raw: Any?): String {
+        val cleaned = when (raw) {
+            null -> ""
+            is String -> raw.trim().lowercase(Locale.US)
+            else -> raw.toString().trim().lowercase(Locale.US)
+        }
+        return when (cleaned) {
+            "priority" -> "priority"
+            "saver" -> "saver"
+            "standard", "" -> "standard"
+            else -> "standard"
+        }
+    }
+
+    fun isMerchantOrderService(normService: String): Boolean {
+        return normService !in setOf(
+            OrderStepConstants.SERVICE_PARCEL,
+            OrderStepConstants.SERVICE_PABILI,
+            OrderStepConstants.SERVICE_TAXI,
+            OrderStepConstants.SERVICE_REQUEST
+        )
+    }
+
+    fun isStatusAllowedForMerchantDeliveryOption(deliveryOptionRaw: Any?, statusRaw: String?): Boolean {
+        val normOption = normalizeDeliveryOption(deliveryOptionRaw)
+        val normStatus = (statusRaw ?: "").trim().lowercase(Locale.US)
+        return if (normOption == "priority") {
+            normStatus in PRIORITY_MERCHANT_ACCEPTABLE_STATUSES
+        } else {
+            normStatus in GENERAL_ACCEPTABLE_STATUSES
+        }
+    }
 
     fun formatRawStatus(raw: Any?): String {
         return when (raw) {
@@ -698,7 +732,8 @@ object AcceptOrderRules {
         serviceTypeRaw: Any?,
         excludeRiderIds: List<String>,
         myUid: String,
-        onHold: Boolean = false
+        onHold: Boolean = false,
+        deliveryOptionRaw: Any? = null
     ): AcceptOrderEvalResult {
         val rawStatus = formatRawStatus(statusRaw)
         if (!exists) {
@@ -760,6 +795,7 @@ object AcceptOrderRules {
         val normService = OrderStepConstants.normalizeOrderServiceKey(rawServiceStr)
             .ifBlank { OrderStepConstants.SERVICE_FOOD }
 
+        val normDeliveryOption = normalizeDeliveryOption(deliveryOptionRaw)
         val acceptable = when (normService) {
             OrderStepConstants.SERVICE_PARCEL,
             OrderStepConstants.SERVICE_PABILI -> normStatus in NON_MERCHANT_ACCEPTABLE_STATUSES
@@ -767,7 +803,11 @@ object AcceptOrderRules {
             OrderStepConstants.SERVICE_REQUEST -> {
                 normStatus in INSTANT_ACCEPTABLE_STATUSES || normReqStatus == "searching"
             }
-            else -> normStatus in GENERAL_ACCEPTABLE_STATUSES
+            else -> if (normDeliveryOption == "priority") {
+                normStatus in PRIORITY_MERCHANT_ACCEPTABLE_STATUSES
+            } else {
+                normStatus in GENERAL_ACCEPTABLE_STATUSES
+            }
         }
 
         return if (acceptable) {
@@ -776,10 +816,19 @@ object AcceptOrderRules {
                 rawStatus = rawStatus
             )
         } else {
+            val unavailableReason = if (isMerchantOrderService(normService)) {
+                if (normDeliveryOption == "priority") {
+                    "Priority orders can only be accepted when Preparing or Ready (current: $rawStatus)"
+                } else {
+                    "Waiting for merchant to mark Ready (current: $rawStatus)"
+                }
+            } else {
+                "This order is no longer available"
+            }
             AcceptOrderEvalResult(
                 decision = AcceptOrderDecision.UNAVAILABLE,
                 rawStatus = rawStatus,
-                reason = "This order is no longer available"
+                reason = unavailableReason
             )
         }
     }
@@ -823,10 +872,16 @@ object AcceptOrderRules {
         walletBalanceValidNumberForRules: Boolean = true,
         walletBalanceRawDesc: String? = null,
         orderRiderIdValidTypeForRules: Boolean = true,
-        orderRiderIdRawDesc: String? = null
+        orderRiderIdRawDesc: String? = null,
+        orderDeliveryOption: String? = null,
+        orderDeliveryOptionRawDesc: String? = null,
+        riderRequestStatus: String? = null,
+        riderRequestStatusRawDesc: String? = null
     ): List<AcceptOrderCheckItem> {
         val normService = OrderStepConstants.normalizeOrderServiceKey(orderServiceType)
             .ifBlank { OrderStepConstants.SERVICE_FOOD }
+        val normDeliveryOption = normalizeDeliveryOption(orderDeliveryOption)
+        val isMerchantSvc = isMerchantOrderService(normService)
         val normRiderStatus = riderStatus.trim().lowercase(Locale.US)
         val normUserRole = userRole?.trim()?.lowercase(Locale.US)
         val roleOk = userDocExists && userRoleValidForRules && normUserRole == "rider"
@@ -851,12 +906,30 @@ object AcceptOrderRules {
             "Wrong value: order.serviceType = ${formatExactStoredValue(orderServiceType)} (must be exact lowercase: food, convenience, parcel, pabili, request_rider, taxi)"
         }
 
-        val statusExactPassed = orderStatus != null && orderStatus in EXACT_ACCEPTABLE_STATUSES
-        val orderStatusDetail = if (statusExactPassed) {
-            "order.status = ${formatExactStoredValue(orderStatus)}"
+        val statusExactInRules = orderStatus != null && orderStatus in EXACT_ACCEPTABLE_STATUSES
+        val statusAllowedByDeliveryOption = if (isMerchantSvc) {
+            isStatusAllowedForMerchantDeliveryOption(normDeliveryOption, orderStatus)
         } else {
-            "Wrong value: order.status = ${formatExactStoredValue(orderStatus)} (Firestore requires exact 'Placed Order', 'Preparing', or 'Ready')"
+            true
         }
+        val statusExactPassed = statusExactInRules && statusAllowedByDeliveryOption
+        val orderStatusLabel = when {
+            !isMerchantSvc -> "Order status is Placed Order, Preparing, or Ready"
+            normDeliveryOption == "priority" -> "Order status is Preparing or Ready (priority)"
+            else -> "Order status is Ready ($normDeliveryOption)"
+        }
+        val orderStatusDetail = when {
+            !statusExactInRules ->
+                "Wrong value: order.status = ${formatExactStoredValue(orderStatus)} (Firestore requires exact 'Placed Order', 'Preparing', or 'Ready')"
+            !statusAllowedByDeliveryOption && normDeliveryOption == "priority" ->
+                "order.status = ${formatExactStoredValue(orderStatus)} (priority requires 'Preparing' or 'Ready', not 'Placed Order')"
+            !statusAllowedByDeliveryOption ->
+                "order.status = ${formatExactStoredValue(orderStatus)} ($normDeliveryOption requires 'Ready')"
+            else ->
+                "order.status = ${formatExactStoredValue(orderStatus)} (deliveryOption='$normDeliveryOption')"
+        }
+        val deliveryOptionDetail = "order.deliveryOption = ${orderDeliveryOptionRawDesc ?: formatExactStoredValue(orderDeliveryOption)} (effective='$normDeliveryOption')"
+        val riderRequestStatusDetail = "order.riderRequest.status = ${riderRequestStatusRawDesc ?: formatExactStoredValue(riderRequestStatus)}"
 
         val effectiveFulfillment = orderFulfillment ?: "delivery"
         val fulfillmentPassed = effectiveFulfillment != "pickup"
@@ -1006,9 +1079,21 @@ object AcceptOrderRules {
             ),
             AcceptOrderCheckItem(
                 key = "order_status_valid",
-                label = "Order status is Placed Order, Preparing, or Ready",
+                label = orderStatusLabel,
                 passed = statusExactPassed,
                 detail = orderStatusDetail
+            ),
+            AcceptOrderCheckItem(
+                key = "delivery_option",
+                label = "Order deliveryOption",
+                passed = true,
+                detail = deliveryOptionDetail
+            ),
+            AcceptOrderCheckItem(
+                key = "rider_request_status",
+                label = "Order riderRequest.status",
+                passed = true,
+                detail = riderRequestStatusDetail
             ),
             AcceptOrderCheckItem(
                 key = "fulfillment_delivery",
@@ -1444,6 +1529,7 @@ data class Order(
     val riderFeeEstimate: Double = 0.0,
     val riderFeeFixed: Double? = null,
     val badge: String = "Standard", // "Priority", "Standard", "Saver", "SPLIT"
+    val deliveryOption: String = "standard", // "priority", "standard", "saver"
     val isPriority: Boolean = false,
     val isPoolable: Boolean = false,
     val maxBatch: Int = 2,
@@ -1551,9 +1637,24 @@ data class Order(
         return releaseTime > 0L && nowMillis < releaseTime
     }
 
+    val resolvedDeliveryOption: String
+        get() = AcceptOrderRules.normalizeDeliveryOption(deliveryOption)
+
+    val isPriorityOrder: Boolean
+        get() = resolvedDeliveryOption == "priority"
+
+    val isReadyForPickup: Boolean
+        get() = status.trim().equals(OrderStepConstants.STATUS_READY, ignoreCase = true)
+
+    val isBeingPrepared: Boolean
+        get() = status.trim().equals(OrderStepConstants.STATUS_PREPARING, ignoreCase = true)
+
+    val isCancelledOrRejected: Boolean
+        get() = status.trim().lowercase(Locale.US) in setOf("cancelled", "canceled", "rejected")
+
     val resolvedEndsWhenReady: Boolean
         get() = endsWhenReady ?: when {
-            badge.equals("saver", ignoreCase = true) -> false
+            resolvedDeliveryOption == "saver" || badge.equals("saver", ignoreCase = true) -> false
             else -> true
         }
 
@@ -2192,6 +2293,8 @@ data class AcceptOrderErrorDetails(
     val rawFulfillment: String? = null,
     val rawPaymentMethod: String? = null,
     val rawStatus: String? = null,
+    val rawDeliveryOption: String? = null,
+    val rawRiderRequestStatus: String? = null,
     val rawCityId: String? = null,
     val statusHistoryAtType: String = "",
     val rawUserRole: String? = null,

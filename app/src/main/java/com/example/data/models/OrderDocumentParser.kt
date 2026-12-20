@@ -799,11 +799,19 @@ object OrderDocumentParser {
         // Validate lateTipAt if present
         parseTolerantTimeMillis(lateTipAtRaw, fieldName = "lateTipAt")
 
+        val hasDeliveryOption = data.containsKey("deliveryOption") && data["deliveryOption"] != null
+        val normalizedDeliveryOption = AcceptOrderRules.normalizeDeliveryOption(data["deliveryOption"])
         val badge = safeString(data["badge"], "Standard").ifBlank { "Standard" }
         val splitParentOrderId = safeStringOrNull(data["splitParentOrderId"])?.takeIf { it.isNotBlank() }
         val isSplitChild = safeBoolean(data["isSplitChild"])
             ?: (badge.equals("split", ignoreCase = true) || !splitParentOrderId.isNullOrBlank())
-        val finalBadge = if (isSplitChild) "SPLIT" else badge
+        val finalBadge = when {
+            isSplitChild -> "SPLIT"
+            normalizedDeliveryOption == "priority" -> "Priority"
+            normalizedDeliveryOption == "saver" -> "Saver"
+            hasDeliveryOption -> "Standard"
+            else -> badge
+        }
 
         val splitOutRaw = data["splitOut"] ?: data["splitItems"]
         val splitOutInfo = safeMap(splitOutRaw)?.let { m ->
@@ -830,9 +838,13 @@ object OrderDocumentParser {
             else -> emptyList()
         }
 
-        val isPriority = safeBoolean(data["isPriority"])
-            ?: (badge.equals("priority", ignoreCase = true) ||
-                safeString(data["priority"]).equals("high", ignoreCase = true))
+        val isPriority = if (hasDeliveryOption) {
+            normalizedDeliveryOption == "priority"
+        } else {
+            safeBoolean(data["isPriority"])
+                ?: (badge.equals("priority", ignoreCase = true) ||
+                    safeString(data["priority"]).equals("high", ignoreCase = true))
+        }
 
         val dispatchDocMap = safeMap(data["dispatch"])
         val isPoolable = !isSplitChild && (
@@ -1020,6 +1032,7 @@ object OrderDocumentParser {
             addDebug("parcel.description", parcelMap?.get("description") ?: parcelMap?.get("itemDescription") ?: data["parcelDescription"])
             addDebug("parcel.fragile", parcelMap?.get("fragile") ?: data["parcelFragile"])
             addDebug("pabili.budget", pabiliMap?.get("budgetLimit") ?: pabiliMap?.get("budget") ?: data["budgetLimit"] ?: data["pabiliBudget"])
+            addDebug("deliveryOption", data["deliveryOption"])
             addDebug("riderRequest.status", riderReqMap?.get("status") ?: data["riderRequestStatus"])
             addDebug("onHold", data["onHold"])
             addDebug("holdReason", data["holdReason"])
@@ -1119,6 +1132,7 @@ object OrderDocumentParser {
             riderFeeEstimate = riderFeeEstimate,
             riderFeeFixed = riderFeeFixed,
             badge = finalBadge,
+            deliveryOption = normalizedDeliveryOption,
             isPriority = isPriority,
             isPoolable = isPoolable,
             maxBatch = maxBatch,

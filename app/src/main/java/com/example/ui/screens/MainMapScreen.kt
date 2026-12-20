@@ -78,6 +78,7 @@ fun MainMapScreen(
     val rateShopOrder by viewModel.rateShopOrder.collectAsState()
     val lateTipBanner by viewModel.lateTipBanner.collectAsState()
     val acceptOrderError by viewModel.acceptOrderError.collectAsState()
+    val merchantCancelledMsg by viewModel.merchantCancelledEvent.collectAsState()
     val liveLoc by viewModel.currentLocation.collectAsState()
 
     val unresolvedTickets by viewModel.unresolvedTickets.collectAsState()
@@ -720,6 +721,47 @@ fun MainMapScreen(
                 AcceptOrderErrorDialog(
                     errorDetails = err,
                     onDismiss = { viewModel.dismissAcceptOrderError() }
+                )
+            }
+
+            // Merchant Cancelled Order Dialog
+            merchantCancelledMsg?.let { cancelledMsg ->
+                AlertDialog(
+                    onDismissRequest = { viewModel.clearMerchantCancelledEvent() },
+                    modifier = Modifier.testTag("merchant_cancelled_dialog"),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Cancel,
+                                contentDescription = "Cancelled",
+                                tint = DelivioRed
+                            )
+                            Text("Order Cancelled", fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    text = {
+                        Text(
+                            text = cancelledMsg,
+                            fontSize = 14.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = { viewModel.clearMerchantCancelledEvent() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DelivioYellow,
+                                contentColor = TextOnYellow
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("merchant_cancelled_ok_button")
+                        ) {
+                            Text("Back to Home", fontWeight = FontWeight.Bold)
+                        }
+                    }
                 )
             }
 

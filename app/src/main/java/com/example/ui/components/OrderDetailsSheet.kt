@@ -1056,7 +1056,11 @@ private fun handleSlideAction(
         return
     }
     when (currentStop.order.foodStepStage) {
-        FoodStepStage.AT_MERCHANT -> onOpenChecklist()
+        FoodStepStage.AT_MERCHANT -> {
+            if (currentStop.order.isReadyForPickup) {
+                onOpenChecklist()
+            }
+        }
         FoodStepStage.AT_CUSTOMER -> {
             val isSplitChild = currentStop.order.isSplitChild || currentStop.order.badge.equals("split", ignoreCase = true)
             if (currentStop.isCod && !isSplitChild) {
@@ -1447,6 +1451,46 @@ private fun ExpandedOrderSheetContent(
                 ParcelSingleStopDetailsCard(stop = currentStop)
                 ParcelCompactInfoCard(order = currentStop.order)
             } else if (!isPabili && activeOrders.size <= 1) {
+                val showPreparingBanner = (foodStage == FoodStepStage.TO_MERCHANT || foodStage == FoodStepStage.AT_MERCHANT) &&
+                    !currentStop.order.isReadyForPickup
+                if (showPreparingBanner) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = DelivioYellowLight.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, DelivioYellowDark.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("order_preparing_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.HourglassTop,
+                                contentDescription = "Preparing",
+                                tint = TextOnYellow,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Order is being prepared",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = TextOnYellow
+                                )
+                                Text(
+                                    text = "Merchant status: ${currentStop.order.status.ifBlank { "Preparing" }}",
+                                    fontSize = 12.sp,
+                                    color = TextOnYellow.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+                }
                 // Food / Convenience / Instant single order: isolated Merchant-only (Steps 1-2) or Customer-only (Steps 3-4)
                 FoodSingleStopDetailsCard(
                     stop = currentStop,
@@ -1689,8 +1733,16 @@ private fun ExpandedOrderSheetContent(
                     )
                 }
             } else {
+                val waitingForMerchantReady = !isTaxi && !isPabili && !isParcel &&
+                    foodStage == FoodStepStage.AT_MERCHANT &&
+                    !currentStop.order.isReadyForPickup
                 SlideToConfirmButton(
-                    text = getSlideButtonLabel(currentStop),
+                    text = if (waitingForMerchantReady) {
+                        "Waiting for the merchant to mark Ready"
+                    } else {
+                        getSlideButtonLabel(currentStop)
+                    },
+                    enabled = !waitingForMerchantReady,
                     onConfirmed = onSlideConfirmed,
                     modifier = Modifier
                         .fillMaxWidth()

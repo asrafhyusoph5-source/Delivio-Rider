@@ -38,6 +38,7 @@ fun EarningsScreen(
 ) {
     val currencySymbol by viewModel.currencySymbol.collectAsState()
     val deliveredOrders by viewModel.deliveredOrders.collectAsState()
+    val cancelledOrders by viewModel.cancelledOrders.collectAsState()
     val questClaims by viewModel.questClaims.collectAsState()
     val sessionClaims by viewModel.sessionClaims.collectAsState()
     val platformTimezone by viewModel.platformTimezone.collectAsState()
@@ -47,6 +48,7 @@ fun EarningsScreen(
     EarningsContent(
         currencySymbol = currencySymbol,
         deliveredOrders = deliveredOrders,
+        cancelledOrders = cancelledOrders,
         questClaims = questClaims.values.toList(),
         sessionClaims = sessionClaims,
         platformTimezone = platformTimezone,
@@ -94,15 +96,17 @@ fun EarningsContent(
     onOpenIncomeHistory: () -> Unit = {},
     onOpenTripChat: (TripRecord) -> Unit = {},
     onReportIssue: (TripRecord) -> Unit = {},
-    nowMillis: Long = System.currentTimeMillis()
+    nowMillis: Long = System.currentTimeMillis(),
+    cancelledOrders: List<Order> = emptyList()
 ) {
-    val todaySummary = remember(deliveredOrders, questClaims, sessionClaims, platformTimezone, nowMillis) {
+    val todaySummary = remember(deliveredOrders, cancelledOrders, questClaims, sessionClaims, platformTimezone, nowMillis) {
         EarningsHistoryCalculator.computeTodaySummary(
             deliveredOrders = deliveredOrders,
             questClaims = questClaims,
             sessionClaims = sessionClaims,
             timezoneId = platformTimezone,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            cancelledOrders = cancelledOrders
         )
     }
 
@@ -453,29 +457,44 @@ internal fun TripHistoryRowCard(
                 }
 
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "$currencySymbol${String.format(Locale.US, "%.2f", trip.deliveryIncomeAfterCommission)}",
-                        fontWeight = FontWeight.Black,
-                        fontSize = 16.sp,
-                        color = DelivioYellowDark
-                    )
-                    if (trip.totalTips > 0.0) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Favorite,
-                                contentDescription = "Tip",
-                                tint = DelivioRed,
-                                modifier = Modifier.size(11.dp)
-                            )
-                            Text(
-                                text = "+$currencySymbol${String.format(Locale.US, "%.2f", trip.totalTips)}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = DelivioGreenDark
-                            )
+                    if (trip.isCancelled) {
+                        Text(
+                            text = "${currencySymbol}0.00",
+                            fontWeight = FontWeight.Black,
+                            fontSize = 16.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "No earnings",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = DelivioRed
+                        )
+                    } else {
+                        Text(
+                            text = "$currencySymbol${String.format(Locale.US, "%.2f", trip.deliveryIncomeAfterCommission)}",
+                            fontWeight = FontWeight.Black,
+                            fontSize = 16.sp,
+                            color = DelivioYellowDark
+                        )
+                        if (trip.totalTips > 0.0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Favorite,
+                                    contentDescription = "Tip",
+                                    tint = DelivioRed,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = "+$currencySymbol${String.format(Locale.US, "%.2f", trip.totalTips)}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = DelivioGreenDark
+                                )
+                            }
                         }
                     }
                 }
@@ -501,14 +520,29 @@ internal fun TripHistoryRowCard(
                     )
                 }
 
-                PaymentBadgeContent(
-                    paymentType = trip.paymentType,
-                    providerLabel = trip.paymentProviderLabel,
-                    amountToCollect = trip.resolvedCodCashCollected,
-                    isRequestRider = trip.serviceType.lowercase(Locale.US).contains("request"),
-                    currencySymbol = currencySymbol,
-                    isLarge = false
-                )
+                if (trip.isCancelled) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = DelivioRed.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = trip.statusLabel.ifBlank { "Cancelled" },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = DelivioRed,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else {
+                    PaymentBadgeContent(
+                        paymentType = trip.paymentType,
+                        providerLabel = trip.paymentProviderLabel,
+                        amountToCollect = trip.resolvedCodCashCollected,
+                        isRequestRider = trip.serviceType.lowercase(Locale.US).contains("request"),
+                        currencySymbol = currencySymbol,
+                        isLarge = false
+                    )
+                }
             }
         }
     }
@@ -549,9 +583,13 @@ internal fun TripDetailDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("${trip.displayMerchantName} • ${trip.area}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "Completed ${trip.completedDateText} at ${trip.timeText}",
+                    text = if (trip.isCancelled) {
+                        "${trip.statusLabel.ifBlank { "Cancelled" }} ${trip.completedDateText} at ${trip.timeText} • No earnings"
+                    } else {
+                        "Completed ${trip.completedDateText} at ${trip.timeText}"
+                    },
                     fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (trip.isCancelled) DelivioRed else MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 HorizontalDivider()

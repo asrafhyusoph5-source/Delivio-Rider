@@ -111,6 +111,16 @@ class RiderRepository(
     private val _deliveredOrders = MutableStateFlow<List<Order>>(emptyList())
     val deliveredOrders: StateFlow<List<Order>> = _deliveredOrders.asStateFlow()
 
+    private val _cancelledOrders = MutableStateFlow<List<Order>>(emptyList())
+    val cancelledOrders: StateFlow<List<Order>> = _cancelledOrders.asStateFlow()
+
+    private val _merchantCancelledEvent = MutableStateFlow<String?>(null)
+    val merchantCancelledEvent: StateFlow<String?> = _merchantCancelledEvent.asStateFlow()
+
+    fun clearMerchantCancelledEvent() {
+        _merchantCancelledEvent.value = null
+    }
+
     private val _sessionClaims = MutableStateFlow<List<SessionClaim>>(emptyList())
     val sessionClaims: StateFlow<List<SessionClaim>> = _sessionClaims.asStateFlow()
 
@@ -1417,7 +1427,24 @@ class RiderRepository(
                     nextRetrySeconds = 0,
                     lastError = null
                 )
-                val activeList = snapshots.documents.mapNotNull { parseOrderSafely(it, "activeOrders") }.filter { order ->
+                val previousActiveIds = _activeOrders.value.map { it.id }.toSet()
+                val parsedOrders = snapshots.documents.mapNotNull { parseOrderSafely(it, "activeOrders") }
+                val cancelledNow = parsedOrders.filter { order ->
+                    order.id in previousActiveIds && order.isCancelledOrRejected
+                }
+                if (cancelledNow.isNotEmpty()) {
+                    val existingCancelledIds = _cancelledOrders.value.map { it.id }.toSet()
+                    val newCancelled = cancelledNow.filter { it.id !in existingCancelledIds }
+                    if (newCancelled.isNotEmpty()) {
+                        _cancelledOrders.value = (newCancelled + _cancelledOrders.value)
+                    }
+                    val firstCancelled = cancelledNow.first()
+                    _merchantCancelledEvent.value = "Order cancelled by the merchant (${firstCancelled.displayOrderNumber})"
+                    cancelledNow.forEach { cancelled ->
+                        setOfferFinalOutcome(cancelled.id, "released")
+                    }
+                }
+                val activeList = parsedOrders.filter { order ->
                     val s = order.status.trim().lowercase()
                     val step = order.riderStep.trim().lowercase()
                     s != "delivered" && s != "cancelled" && s != "canceled" && s != "rejected" && step != "completed"
@@ -1529,10 +1556,14 @@ class RiderRepository(
                     lastError = null
                 )
                 val deliveredStatusSet = setOf("delivered", "completed")
-                val orders = snapshots.documents
+                val allAssignedOrders = snapshots.documents
                     .mapNotNull { parseOrderSafely(it, "deliveredOrders") }
+                val orders = allAssignedOrders
                     .filter { it.status.trim().lowercase(Locale.US) in deliveredStatusSet }
+                val cancelledList = allAssignedOrders
+                    .filter { it.isCancelledOrRejected }
                 _deliveredOrders.value = orders
+                _cancelledOrders.value = cancelledList
 
                 for (order in orders) {
                     val prev = knownLateTips[order.id] ?: 0.0
@@ -2418,6 +2449,8 @@ class RiderRepository(
             var lastObservedRawFulfillment: String? = firstOrder?.fulfillment
             var lastObservedRawPaymentMethod: String? = firstOrder?.paymentMethod
             var lastObservedExactStatus: String? = firstOrder?.status
+            var lastObservedDeliveryOption: String? = firstOrder?.deliveryOption
+            var lastObservedRiderRequestStatus: String? = firstOrder?.riderRequestStatus
             var lastObservedRawCityId: String? = firstOrder?.cityId
             var lastObservedHistoryAtType: String = StatusHistoryHelper.describeAtType(Timestamp.now())
             val lastObservedUserRole: String = userRoleRawDesc
@@ -2518,6 +2551,28 @@ class RiderRepository(
                             }
                             val rawReqMap = if (exists) OrderDocumentParser.safeMap(snapshot.get("riderRequest")) else null
                             val rawReqStatus = rawReqMap?.get("status") ?: if (exists) snapshot.get("riderRequestStatus") else null
+                            val rawReqStatusStr = rawReqStatus?.let { it as? String ?: it.toString() }
+                            val rawReqStatusDesc = if (exists) {
+                                val hasReqStatusKey = (rawReqMap != null && rawReqMap.containsKey("status")) || snapshot.contains("riderRequestStatus")
+                                AcceptOrderRules.describeRawFirestoreValue(rawReqStatus, hasReqStatusKey)
+                            } else {
+                                "(missing doc)"
+                            }
+                            lastObservedRiderRequestStatus = rawReqStatusDesc
+
+                            val hasDeliveryOptionKey = exists && snapshot.contains("deliveryOption")
+                            val rawDeliveryOptionObj = if (exists) snapshot.get("deliveryOption") else null
+                            val exactDeliveryOptionRaw: String? = if (exists) {
+                                rawDeliveryOptionObj?.let { it as? String ?: it.toString() }
+                            } else {
+                                order.deliveryOption
+                            }
+                            val deliveryOptionRawDesc = if (exists) {
+                                AcceptOrderRules.describeRawFirestoreValue(rawDeliveryOptionObj, hasDeliveryOptionKey)
+                            } else {
+                                "(missing doc)"
+                            }
+                            lastObservedDeliveryOption = deliveryOptionRawDesc
 
                             val hasExcludeKey = exists && snapshot.contains("excludeRiderIds")
                             val rawExcludeObj = if (exists) snapshot.get("excludeRiderIds") else null
@@ -2561,7 +2616,8 @@ class RiderRepository(
                                 serviceTypeRaw = exactServiceRaw,
                                 excludeRiderIds = excludes,
                                 myUid = authUid,
-                                onHold = isOnHold
+                                onHold = isOnHold,
+                                deliveryOptionRaw = rawDeliveryOptionObj
                             )
 
                             if (eval.decision == AcceptOrderDecision.ALREADY_OURS) {
@@ -2642,7 +2698,11 @@ class RiderRepository(
                                 walletBalanceValidNumberForRules = walletBalanceValidNumberForRules,
                                 walletBalanceRawDesc = walletBalanceRawDesc,
                                 orderRiderIdValidTypeForRules = orderRiderIdValidType,
-                                orderRiderIdRawDesc = orderRiderIdRawDesc
+                                orderRiderIdRawDesc = orderRiderIdRawDesc,
+                                orderDeliveryOption = exactDeliveryOptionRaw,
+                                orderDeliveryOptionRawDesc = deliveryOptionRawDesc,
+                                riderRequestStatus = rawReqStatusStr,
+                                riderRequestStatusRawDesc = rawReqStatusDesc
                             )
                             lastObservedChecks = checks
 
@@ -2944,7 +3004,9 @@ class RiderRepository(
                             orderPaymentMethod = targetOrd.paymentMethod,
                             orderStatus = targetOrd.status,
                             statusHistoryAtValue = fallbackAt,
-                            orderRiderIdIsNull = targetOrd.riderId == null
+                            orderRiderIdIsNull = targetOrd.riderId == null,
+                            orderDeliveryOption = targetOrd.deliveryOption,
+                            riderRequestStatus = targetOrd.riderRequestStatus
                         )
                     } else emptyList()
                 }
@@ -2963,6 +3025,8 @@ class RiderRepository(
                     rawFulfillment = lastObservedRawFulfillment,
                     rawPaymentMethod = lastObservedRawPaymentMethod,
                     rawStatus = lastObservedExactStatus,
+                    rawDeliveryOption = lastObservedDeliveryOption,
+                    rawRiderRequestStatus = lastObservedRiderRequestStatus,
                     rawCityId = lastObservedRawCityId,
                     statusHistoryAtType = lastObservedHistoryAtType,
                     rawUserRole = lastObservedUserRole,
@@ -3557,6 +3621,14 @@ class RiderRepository(
                         FirebaseFirestoreException.Code.ABORTED
                     )
                 }
+                val isMerchantPickupStep = expectedFood == FoodStepStage.AT_MERCHANT &&
+                    AcceptOrderRules.isMerchantOrderService(serviceType)
+                if (isMerchantPickupStep && !actualDbStatus.equals(OrderStepConstants.STATUS_READY, ignoreCase = true)) {
+                    throw FirebaseFirestoreException(
+                        "Waiting for the merchant to mark Ready",
+                        FirebaseFirestoreException.Code.ABORTED
+                    )
+                }
                 val finalUpdates = updates.toMutableMap()
                 if (expectedFood == FoodStepStage.TO_MERCHANT && actualDbStatus.isNotBlank()) {
                     // Preserve live merchant status (e.g. Preparing -> Ready) without overwriting it on arrival
@@ -4064,6 +4136,8 @@ class RiderRepository(
         _lastTaxiDiagnostics.value = null
         latestRawCandidateOrders = emptyList()
         _candidateOrders.value = emptyList()
+        _cancelledOrders.value = emptyList()
+        _merchantCancelledEvent.value = null
         _dispatchListenerStatus.value = DispatchListenerStatus(state = ListenerConnectionState.DISCONNECTED)
     }
 

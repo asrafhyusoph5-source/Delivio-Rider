@@ -231,7 +231,9 @@ data class TripRecord(
     val customerId: String = "",
     val closedAtMillis: Long? = null,
     val branchName: String = "",
-    val branchCode: String = ""
+    val branchCode: String = "",
+    val isCancelled: Boolean = false,
+    val statusLabel: String = "Completed"
 ) {
     val displayMerchantName: String
         get() = formatMerchantDisplayName(merchantName, branchName, branchCode).ifBlank { merchantName }
@@ -349,6 +351,49 @@ object EarningsHistoryCalculator {
         )
     }
 
+    fun buildCancelledTripRecord(
+        order: Order,
+        timezoneId: String? = WalletLedgerHelper.DEFAULT_TIMEZONE_ID
+    ): TripRecord {
+        val tz = WalletLedgerHelper.resolveTimeZone(timezoneId)
+        val eventMs = resolveOrderTimestampMillis(order)
+        val safeMs = if (eventMs > 0L) eventMs else System.currentTimeMillis()
+        val timeFmt = SimpleDateFormat("h:mm a", Locale.US).apply { timeZone = tz }
+        val dateFmt = SimpleDateFormat("MMM d, yyyy", Locale.US).apply { timeZone = tz }
+        val displayStatus = order.status.trim().ifBlank { "Cancelled" }
+        return TripRecord(
+            id = order.id,
+            orderNumber = order.orderNumber,
+            serviceType = OrderStepConstants.getServiceBadge(order.serviceType),
+            merchantName = if (order.isTaxi) (order.stops.firstOrNull()?.address ?: "Pickup Point") else order.merchantName,
+            area = if (order.isTaxi) {
+                "${order.customerArea} (${order.stops.size + 1} stops)"
+            } else {
+                val from = order.merchantAddress.take(20).ifBlank { order.displayPickupName }
+                val to = order.customerArea.ifBlank { order.customerAddress.take(20) }
+                "$from to $to"
+            },
+            timeText = timeFmt.format(Date(safeMs)),
+            completedDateText = dateFmt.format(Date(safeMs)),
+            completedAtMillis = eventMs,
+            deliveryIncomeAfterCommission = 0.0,
+            tip = 0.0,
+            lateTip = 0.0,
+            totalIncome = 0.0,
+            paymentMethod = order.paymentMethod,
+            paymentProvider = order.paymentProvider,
+            cashToCollect = 0.0,
+            codCollected = 0.0,
+            customerName = order.customerName,
+            customerId = order.customerId,
+            closedAtMillis = OrderChatConstants.getOrderClosedTimeMillis(order) ?: eventMs.takeIf { it > 0L },
+            branchName = if (order.isTaxi) "" else order.branchName,
+            branchCode = if (order.isTaxi) "" else order.branchCode,
+            isCancelled = true,
+            statusLabel = displayStatus
+        )
+    }
+
     private fun extractCreditedBonuses(
         questClaims: List<QuestClaim>,
         sessionClaims: List<SessionClaim>
@@ -366,8 +411,9 @@ object EarningsHistoryCalculator {
         trips: List<TripRecord>,
         bonuses: Double
     ): EarningsPeriodSummary {
-        val deliveryFees = PricingEngine.round2(trips.sumOf { it.deliveryIncomeAfterCommission })
-        val tips = PricingEngine.round2(trips.sumOf { it.totalTips })
+        val completedTrips = trips.filterNot { it.isCancelled }
+        val deliveryFees = PricingEngine.round2(completedTrips.sumOf { it.deliveryIncomeAfterCommission })
+        val tips = PricingEngine.round2(completedTrips.sumOf { it.totalTips })
         val roundedBonuses = PricingEngine.round2(bonuses.coerceAtLeast(0.0))
         val totalIncome = PricingEngine.round2(deliveryFees + tips + roundedBonuses)
         return EarningsPeriodSummary(
@@ -375,7 +421,7 @@ object EarningsHistoryCalculator {
             tips = tips,
             bonuses = roundedBonuses,
             totalIncome = totalIncome,
-            jobsCount = trips.size,
+            jobsCount = completedTrips.size,
             trips = trips.sortedByDescending { it.completedAtMillis }
         )
     }
@@ -385,13 +431,19 @@ object EarningsHistoryCalculator {
         questClaims: List<QuestClaim>,
         sessionClaims: List<SessionClaim>,
         timezoneId: String? = WalletLedgerHelper.DEFAULT_TIMEZONE_ID,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        cancelledOrders: List<Order> = emptyList()
     ): EarningsPeriodSummary {
         val zoneId = WalletLedgerHelper.resolveZoneId(timezoneId)
         val todayDate = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val allTrips = deliveredOrders
+        val deliveredTrips = deliveredOrders
             .distinctBy { it.id }
             .map { buildTripRecord(it, timezoneId) }
+        val cancelledTrips = cancelledOrders
+            .filter { cand -> deliveredOrders.none { it.id == cand.id } }
+            .distinctBy { it.id }
+            .map { buildCancelledTripRecord(it, timezoneId) }
+        val allTrips = deliveredTrips + cancelledTrips
         val todayTrips = allTrips.filter { trip ->
             trip.completedAtMillis > 0L &&
                 Instant.ofEpochMilli(trip.completedAtMillis).atZone(zoneId).toLocalDate() == todayDate
@@ -410,13 +462,19 @@ object EarningsHistoryCalculator {
         questClaims: List<QuestClaim>,
         sessionClaims: List<SessionClaim>,
         timezoneId: String? = WalletLedgerHelper.DEFAULT_TIMEZONE_ID,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        cancelledOrders: List<Order> = emptyList()
     ): List<IncomeHistoryRow> {
         val zoneId = WalletLedgerHelper.resolveZoneId(timezoneId)
         val todayDate = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val allTrips = deliveredOrders
+        val deliveredTrips = deliveredOrders
             .distinctBy { it.id }
             .map { buildTripRecord(it, timezoneId) }
+        val cancelledTrips = cancelledOrders
+            .filter { cand -> deliveredOrders.none { it.id == cand.id } }
+            .distinctBy { it.id }
+            .map { buildCancelledTripRecord(it, timezoneId) }
+        val allTrips = (deliveredTrips + cancelledTrips)
             .filter { it.completedAtMillis > 0L }
         val allBonuses = extractCreditedBonuses(questClaims, sessionClaims)
 

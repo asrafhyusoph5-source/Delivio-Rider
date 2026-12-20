@@ -1073,20 +1073,19 @@ object GeneralDispatchEvaluator {
             )
         }
 
-        val readyOk = if (order.isScheduled) {
-            order.merchantAccepted ||
-                order.status.equals(OrderStepConstants.STATUS_PREPARING, ignoreCase = true) ||
-                order.status.equals(OrderStepConstants.STATUS_READY, ignoreCase = true) ||
-                !order.status.equals(OrderStepConstants.STATUS_PLACED_ORDER, ignoreCase = true)
+        val isPriorityOrder = order.resolvedDeliveryOption == "priority"
+        val readyOk = if (isPriorityOrder) {
+            order.isBeingPrepared || order.isReadyForPickup
         } else {
-            val s = order.status.trim().lowercase()
-            s in listOf("preparing", "ready") ||
-                order.status == OrderStepConstants.STATUS_PREPARING ||
-                order.status == OrderStepConstants.STATUS_READY ||
-                (order.merchantAccepted && s != "placed order" && s != "placed_order")
+            order.isReadyForPickup
         }
         if (!readyOk) {
-            return InstantDispatchResult(false, "waiting for merchant (${order.status})", distKm)
+            val waitReason = if (isPriorityOrder) {
+                "priority waiting for Preparing or Ready (${order.status})"
+            } else {
+                "waiting for merchant Ready (${order.status})"
+            }
+            return InstantDispatchResult(false, waitReason, distKm)
         }
         return InstantDispatchResult(true, null, distKm)
     }

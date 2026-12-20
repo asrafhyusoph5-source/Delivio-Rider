@@ -130,6 +130,8 @@ fun AcceptOrderErrorDialog(
         appendLine("  order.fulfillment: ${formatExactRaw(errorDetails.rawFulfillment)}")
         appendLine("  order.paymentMethod: ${formatExactRaw(errorDetails.rawPaymentMethod)}")
         appendLine("  order.status: ${formatExactRaw(resolvedRawStatus)}")
+        appendLine("  order.deliveryOption: ${formatExactRaw(errorDetails.rawDeliveryOption)}")
+        appendLine("  order.riderRequest.status: ${formatExactRaw(errorDetails.rawRiderRequestStatus)}")
         appendLine("  order.cityId: ${formatExactRaw(errorDetails.rawCityId)}")
         appendLine("  statusHistory[new].at type: $resolvedAtType")
         errorDetails.rawOrderRiderId?.let { appendLine("  order.riderId (raw): $it") }
@@ -449,6 +451,8 @@ fun AcceptOrderErrorDialog(
                                 RawValueLine("order.fulfillment", formatExactRaw(errorDetails.rawFulfillment))
                                 RawValueLine("order.paymentMethod", formatExactRaw(errorDetails.rawPaymentMethod))
                                 RawValueLine("order.status", formatExactRaw(resolvedRawStatus))
+                                RawValueLine("order.deliveryOption", formatExactRaw(errorDetails.rawDeliveryOption))
+                                RawValueLine("order.riderRequest.status", formatExactRaw(errorDetails.rawRiderRequestStatus))
                                 RawValueLine("order.cityId", formatExactRaw(errorDetails.rawCityId))
                                 RawValueLine("statusHistory[new].at", resolvedAtType)
                                 errorDetails.rawOrderRiderId?.let { RawValueLine("order.riderId (raw)", it) }

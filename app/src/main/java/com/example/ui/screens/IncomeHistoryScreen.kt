@@ -35,6 +35,7 @@ fun IncomeHistoryScreen(
 ) {
     val currencySymbol by viewModel.currencySymbol.collectAsState()
     val deliveredOrders by viewModel.deliveredOrders.collectAsState()
+    val cancelledOrders by viewModel.cancelledOrders.collectAsState()
     val questClaims by viewModel.questClaims.collectAsState()
     val sessionClaims by viewModel.sessionClaims.collectAsState()
     val platformTimezone by viewModel.platformTimezone.collectAsState()
@@ -44,6 +45,7 @@ fun IncomeHistoryScreen(
     IncomeHistoryContent(
         currencySymbol = currencySymbol,
         deliveredOrders = deliveredOrders,
+        cancelledOrders = cancelledOrders,
         questClaims = questClaims.values.toList(),
         sessionClaims = sessionClaims,
         platformTimezone = platformTimezone,
@@ -89,7 +91,8 @@ fun IncomeHistoryContent(
     onBack: () -> Unit,
     onOpenTripChat: (TripRecord) -> Unit = {},
     onReportIssue: (TripRecord) -> Unit = {},
-    nowMillis: Long = System.currentTimeMillis()
+    nowMillis: Long = System.currentTimeMillis(),
+    cancelledOrders: List<Order> = emptyList()
 ) {
     var selectedTab by remember { mutableStateOf(IncomeHistoryTab.DAILY) }
     var selectedPastRow by remember { mutableStateOf<IncomeHistoryRow?>(null) }
@@ -99,14 +102,15 @@ fun IncomeHistoryContent(
         selectedPastRow = null
     }
 
-    val historyRows = remember(selectedTab, deliveredOrders, questClaims, sessionClaims, platformTimezone, nowMillis) {
+    val historyRows = remember(selectedTab, deliveredOrders, cancelledOrders, questClaims, sessionClaims, platformTimezone, nowMillis) {
         EarningsHistoryCalculator.buildHistoryRows(
             tab = selectedTab,
             deliveredOrders = deliveredOrders,
             questClaims = questClaims,
             sessionClaims = sessionClaims,
             timezoneId = platformTimezone,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            cancelledOrders = cancelledOrders
         )
     }
 

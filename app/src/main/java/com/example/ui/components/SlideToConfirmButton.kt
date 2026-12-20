@@ -55,8 +55,8 @@ fun SlideToConfirmButton(
         // Center Instruction Text
         Text(
             text = text,
-            color = TextOnYellow,
-            fontSize = 14.sp,
+            color = if (enabled) TextOnYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = if (enabled) 14.sp else 12.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center,
             modifier = Modifier
@@ -69,9 +69,9 @@ fun SlideToConfirmButton(
             modifier = Modifier
                 .offset { IntOffset(offsetX.roundToInt() + with(density) { 4.dp.roundToPx() }, 0) }
                 .size(thumbSize)
-                .shadow(6.dp, CircleShape)
+                .shadow(if (enabled) 6.dp else 0.dp, CircleShape)
                 .clip(CircleShape)
-                .background(Color(0xFF1A1A1A))
+                .background(if (enabled) Color(0xFF1A1A1A) else Color(0xFF6B7280))
                 .testTag("slide_confirm_thumb")
                 .draggable(
                     enabled = enabled,
@@ -92,8 +92,8 @@ fun SlideToConfirmButton(
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                contentDescription = "Slide to confirm",
-                tint = DelivioYellow,
+                contentDescription = if (enabled) "Slide to confirm" else "Pickup locked until Ready",
+                tint = if (enabled) DelivioYellow else Color.White.copy(alpha = 0.65f),
                 modifier = Modifier.size(24.dp)
             )
         }

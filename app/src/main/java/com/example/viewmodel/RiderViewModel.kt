@@ -107,6 +107,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     val incomingOffer = riderRepository.incomingOffer
     val incomingOfferBundle = riderRepository.incomingOfferBundle
     val deliveredOrders = riderRepository.deliveredOrders
+    val cancelledOrders = riderRepository.cancelledOrders
+    val merchantCancelledEvent = riderRepository.merchantCancelledEvent
+    fun clearMerchantCancelledEvent() = riderRepository.clearMerchantCancelledEvent()
     val sessionClaims = riderRepository.sessionClaims
     val commissionSettings = riderRepository.commissionSettings
     val deliveryRatesV2 = riderRepository.deliveryRatesV2
