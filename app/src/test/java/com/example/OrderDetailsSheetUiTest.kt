@@ -488,6 +488,7 @@ class OrderDetailsSheetUiTest {
             customerName = "Maria Santos",
             customerLat = 9.7500,
             customerLng = 118.7360,
+            status = OrderStepConstants.STATUS_READY,
             riderStep = OrderStepConstants.STEP_AT_MERCHANT,
             items = listOf(OrderItem(name = "Chickenjoy", quantity = 1, price = 120.0))
         )

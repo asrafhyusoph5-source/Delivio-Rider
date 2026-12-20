@@ -351,10 +351,12 @@ class NavigationDrawerProfileServicesRobolectricTest {
             orderRiderIdIsNull = false
         )
         val byKey = checks.associateBy { it.key }
-        assertEquals(12, checks.size)
+        assertEquals(14, checks.size)
         assertFalse(byKey.getValue("rider_status").passed)
         assertTrue(byKey.getValue("service_type_valid").passed)
         assertFalse(byKey.getValue("order_status_valid").passed)
+        assertTrue(byKey.containsKey("delivery_option"))
+        assertTrue(byKey.containsKey("rider_request_status"))
         assertFalse(byKey.getValue("fulfillment_delivery").passed)
         assertFalse(byKey.getValue("allowed_services").passed)
         assertFalse(byKey.getValue("vehicle_match").passed)
