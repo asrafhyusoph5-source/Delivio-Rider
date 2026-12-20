@@ -1057,7 +1057,7 @@ private fun handleSlideAction(
     }
     when (currentStop.order.foodStepStage) {
         FoodStepStage.AT_MERCHANT -> {
-            if (currentStop.order.isReadyForPickup) {
+            if (currentStop.order.isRequestRider || currentStop.order.isReadyForPickup) {
                 onOpenChecklist()
             }
         }
@@ -1451,7 +1451,9 @@ private fun ExpandedOrderSheetContent(
                 ParcelSingleStopDetailsCard(stop = currentStop)
                 ParcelCompactInfoCard(order = currentStop.order)
             } else if (!isPabili && activeOrders.size <= 1) {
-                val showPreparingBanner = (foodStage == FoodStepStage.TO_MERCHANT || foodStage == FoodStepStage.AT_MERCHANT) &&
+                val isMerchantOrder = !currentStop.order.isRequestRider
+                val showPreparingBanner = isMerchantOrder &&
+                    (foodStage == FoodStepStage.TO_MERCHANT || foodStage == FoodStepStage.AT_MERCHANT) &&
                     !currentStop.order.isReadyForPickup
                 if (showPreparingBanner) {
                     Surface(
@@ -1734,6 +1736,7 @@ private fun ExpandedOrderSheetContent(
                 }
             } else {
                 val waitingForMerchantReady = !isTaxi && !isPabili && !isParcel &&
+                    !currentStop.order.isRequestRider &&
                     foodStage == FoodStepStage.AT_MERCHANT &&
                     !currentStop.order.isReadyForPickup
                 SlideToConfirmButton(

@@ -799,7 +799,6 @@ object OrderDocumentParser {
         // Validate lateTipAt if present
         parseTolerantTimeMillis(lateTipAtRaw, fieldName = "lateTipAt")
 
-        val hasDeliveryOption = data.containsKey("deliveryOption") && data["deliveryOption"] != null
         val normalizedDeliveryOption = AcceptOrderRules.normalizeDeliveryOption(data["deliveryOption"])
         val badge = safeString(data["badge"], "Standard").ifBlank { "Standard" }
         val splitParentOrderId = safeStringOrNull(data["splitParentOrderId"])?.takeIf { it.isNotBlank() }
@@ -809,8 +808,7 @@ object OrderDocumentParser {
             isSplitChild -> "SPLIT"
             normalizedDeliveryOption == "priority" -> "Priority"
             normalizedDeliveryOption == "saver" -> "Saver"
-            hasDeliveryOption -> "Standard"
-            else -> badge
+            else -> "Standard"
         }
 
         val splitOutRaw = data["splitOut"] ?: data["splitItems"]
@@ -838,13 +836,7 @@ object OrderDocumentParser {
             else -> emptyList()
         }
 
-        val isPriority = if (hasDeliveryOption) {
-            normalizedDeliveryOption == "priority"
-        } else {
-            safeBoolean(data["isPriority"])
-                ?: (badge.equals("priority", ignoreCase = true) ||
-                    safeString(data["priority"]).equals("high", ignoreCase = true))
-        }
+        val isPriority = normalizedDeliveryOption == "priority"
 
         val dispatchDocMap = safeMap(data["dispatch"])
         val isPoolable = !isSplitChild && (

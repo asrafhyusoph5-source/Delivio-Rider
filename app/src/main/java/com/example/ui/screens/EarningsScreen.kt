@@ -165,8 +165,14 @@ fun EarningsContent(
 
             // 3. Today's Trip History Header
             item {
+                val cancelledCount = todaySummary.trips.count { it.isCancelled }
+                val headerText = if (cancelledCount > 0) {
+                    "Trip History (${todaySummary.jobsCount}, $cancelledCount cancelled)"
+                } else {
+                    "Trip History (${todaySummary.jobsCount})"
+                }
                 Text(
-                    text = "Trip History (${todaySummary.jobsCount})",
+                    text = headerText,
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 17.sp,
                     color = MaterialTheme.colorScheme.onBackground,
